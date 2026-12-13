@@ -3,12 +3,17 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <wincrypt.h>
 #else
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #endif
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include <cctype>
 #include <cstdlib>
@@ -52,6 +57,19 @@ const socket_t kBadSocket = -1;
 void close_socket(socket_t s) { close(s); }
 #endif
 
+struct Connection {
+    socket_t sock = kBadSocket;
+    SSL* ssl = nullptr;
+
+    Connection() = default;
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+    ~Connection() {
+        if (ssl) SSL_free(ssl);
+        if (sock != kBadSocket) close_socket(sock);
+    }
+};
+
 bool init_sockets(std::string& err) {
 #ifdef _WIN32
     static bool tried = false;
@@ -67,6 +85,81 @@ bool init_sockets(std::string& err) {
     (void)err;
     return true;
 #endif
+}
+
+#ifdef _WIN32
+void load_windows_roots(SSL_CTX* ctx) {
+    HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
+    if (!store) return;
+    X509_STORE* x509_store = SSL_CTX_get_cert_store(ctx);
+    PCCERT_CONTEXT cert = nullptr;
+    while ((cert = CertEnumCertificatesInStore(store, cert)) != nullptr) {
+        const unsigned char* data = cert->pbCertEncoded;
+        X509* x509 = d2i_X509(nullptr, &data, (long)cert->cbCertEncoded);
+        if (x509) {
+            X509_STORE_add_cert(x509_store, x509);
+            X509_free(x509);
+        }
+    }
+    CertCloseStore(store, 0);
+}
+#endif
+
+SSL_CTX* tls_context(std::string& err) {
+    static SSL_CTX* ctx = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (ctx) {
+            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
+            SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
+            SSL_CTX_set_default_verify_paths(ctx);
+#ifdef _WIN32
+            load_windows_roots(ctx);
+#endif
+        }
+    }
+    if (!ctx) err = "could not set up secure connections";
+    return ctx;
+}
+
+std::string tls_error() {
+    unsigned long code = ERR_get_error();
+    if (code == 0) return "handshake failed";
+    char buf[256];
+    ERR_error_string_n(code, buf, sizeof(buf));
+    return buf;
+}
+
+bool start_tls(Connection& conn, const std::string& host, std::string& err) {
+    SSL_CTX* ctx = tls_context(err);
+    if (!ctx) return false;
+
+    ERR_clear_error();
+    conn.ssl = SSL_new(ctx);
+    if (!conn.ssl) {
+        err = "could not set up a secure connection";
+        return false;
+    }
+    SSL_set_fd(conn.ssl, (int)conn.sock);
+    SSL_set_tlsext_host_name(conn.ssl, host.c_str());
+    SSL_set1_host(conn.ssl, host.c_str());
+
+    if (SSL_connect(conn.ssl) != 1) {
+        long verify = SSL_get_verify_result(conn.ssl);
+        if (verify != X509_V_OK) {
+            err = "the certificate for " + host + " is not trusted: " +
+                  X509_verify_cert_error_string(verify);
+        } else {
+            err = "secure connection to " + host + " failed: " + tls_error();
+        }
+        return false;
+    }
+    return true;
 }
 
 void set_timeouts(socket_t s) {
@@ -107,31 +200,36 @@ socket_t connect_to(const std::string& host, int port, std::string& err) {
     return s;
 }
 
-bool send_all(socket_t s, const std::string& data) {
+bool send_all(Connection& conn, const std::string& data) {
     size_t sent = 0;
     while (sent < data.size()) {
-        int n = send(s, data.data() + sent, (int)(data.size() - sent), 0);
+        int chunk = (int)(data.size() - sent);
+        int n = conn.ssl ? SSL_write(conn.ssl, data.data() + sent, chunk)
+                         : send(conn.sock, data.data() + sent, chunk, 0);
         if (n <= 0) return false;
         sent += (size_t)n;
     }
     return true;
 }
 
-bool receive_all(socket_t s, std::string& out, std::string& err) {
+bool receive_all(Connection& conn, std::string& out, std::string& err) {
     char buffer[16384];
     while (true) {
-        int n = recv(s, buffer, sizeof(buffer), 0);
-        if (n == 0) return true;
-        if (n < 0) {
-            if (!out.empty()) return true;
-            err = "no response from the server";
-            return false;
+        int n = conn.ssl ? SSL_read(conn.ssl, buffer, (int)sizeof(buffer))
+                         : recv(conn.sock, buffer, (int)sizeof(buffer), 0);
+        if (n > 0) {
+            out.append(buffer, (size_t)n);
+            if (out.size() > kMaxResponseBytes) {
+                err = "response too large";
+                return false;
+            }
+            continue;
         }
-        out.append(buffer, (size_t)n);
-        if (out.size() > kMaxResponseBytes) {
-            err = "response too large";
-            return false;
-        }
+        if (n == 0 && !conn.ssl) return true;
+        if (conn.ssl && SSL_get_error(conn.ssl, n) == SSL_ERROR_ZERO_RETURN) return true;
+        if (!out.empty()) return true;
+        err = "no response from the server";
+        return false;
     }
 }
 
@@ -213,12 +311,16 @@ bool parse_response(const std::string& raw, HttpResponse& out, std::string& err)
 bool fetch_once(const Url& url, HttpResponse& out, std::string& err) {
     if (!init_sockets(err)) return false;
 
-    socket_t s = connect_to(url.host, url.port, err);
-    if (s == kBadSocket) return false;
-    set_timeouts(s);
+    Connection conn;
+    conn.sock = connect_to(url.host, url.port, err);
+    if (conn.sock == kBadSocket) return false;
+    set_timeouts(conn.sock);
+
+    bool secure = url.scheme == "https";
+    if (secure && !start_tls(conn, url.host, err)) return false;
 
     std::string host = url.host;
-    if (url.port != 80) host += ":" + std::to_string(url.port);
+    if (url.port != (secure ? 443 : 80)) host += ":" + std::to_string(url.port);
     std::string request = "GET " + url.path + " HTTP/1.1\r\n"
                           "Host: " + host + "\r\n"
                           "User-Agent: minibrowser/0.1\r\n"
@@ -228,9 +330,7 @@ bool fetch_once(const Url& url, HttpResponse& out, std::string& err) {
                           "\r\n";
 
     std::string raw;
-    bool ok = send_all(s, request) && receive_all(s, raw, err);
-    close_socket(s);
-    if (!ok) {
+    if (!send_all(conn, request) || !receive_all(conn, raw, err)) {
         if (err.empty()) err = "connection to " + url.host + " failed";
         return false;
     }
@@ -256,8 +356,8 @@ bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& er
             out.body = (current.path == "blank") ? "" : kBuiltInPage;
             return true;
         }
-        if (current.scheme != "http") {
-            err = "secure (https://) pages are not supported yet: " + current.to_string();
+        if (current.scheme != "http" && current.scheme != "https") {
+            err = "unsupported scheme: " + current.scheme;
             return false;
         }
 

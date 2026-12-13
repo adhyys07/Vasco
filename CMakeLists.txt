@@ -57,8 +57,11 @@ else()
   target_link_libraries(minibrowser PRIVATE ${SDL2_TTF_LIBRARY})
 endif()
 
+find_package(OpenSSL REQUIRED)
+target_link_libraries(minibrowser PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+
 if(WIN32)
-  target_link_libraries(minibrowser PRIVATE ws2_32)
+  target_link_libraries(minibrowser PRIVATE ws2_32 crypt32)
 endif()
 
 if(MSVC)

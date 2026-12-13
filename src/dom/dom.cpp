@@ -2,14 +2,20 @@
 #include <cstdio>
 
 const Node* find_first(const Node* root, const std::string& tag) {
-	(void)root;
-	(void)tag;
-	return nullptr;
+    if (!root) return nullptr;
+    if (root->type == NodeType::Element && root->tag == tag) return root;
+    for (const auto& child : root->children) {
+        if (const Node* found = find_first(child.get(), tag)) return found;
+    }
+    return nullptr;
 }
 
 std::string text_content(const Node* node) {
-    (void)node;
-    return "";
+    if (!node) return "";
+    if (node->type == NodeType::Text) return node->text;
+    std::string out;
+    for (const auto& child : node->children) out += text_content(child.get());
+    return out;
 }
 
 void dump_tree(const Node* node, int depth) {

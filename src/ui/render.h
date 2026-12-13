@@ -15,7 +15,9 @@ public:
     int line_height(const FontKey& font) override;
     int ascent(const FontKey& font) override;
  
-    void draw(const DisplayList& list, int scroll_y);
+    void begin_frame();
+    void draw_list(const DisplayList& list, int dx, int dy, const Rect& clip);
+    void end_frame();
     void set_title(const std::string& title);
     void window_size(int& width, int& height) const;
 

@@ -21,6 +21,7 @@ add_executable(minibrowser
   src/layout/layout.cpp
 
   src/ui/render.cpp
+  src/ui/chrome.cpp
 )
 
 # All project headers are included src-root-relative, e.g. #include "net/url.h".

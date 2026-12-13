@@ -1,13 +1,28 @@
 #include "net/http.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
+#include <cctype>
+#include <cstdlib>
+#include <string>
+
 namespace {
+
 const char* kBuiltInPage = R"HTML(<!DOCTYPE html>
 <html>
 <head><title>minibrowser test page</title></head>
 <body>
   <h1>It renders.</h1>
   <p>This page is compiled into the binary, so layout and painting can be
-     debugged before the network layer exists. Here is <b>bold</b> text,
+     debugged without a network. Here is <b>bold</b> text,
      some <i>italic</i> text, and an entity: &copy; 2026 &amp; counting.</p>
   <h2>A list</h2>
   <ul>
@@ -19,21 +34,245 @@ const char* kBuiltInPage = R"HTML(<!DOCTYPE html>
   <h2>Preformatted</h2>
   <pre>  whitespace   is preserved here
   and newlines are too</pre>
-  <p>A <a href="/hypertext/WWW/TheProject.html">link to the first web page</a>
-     once your socket layer works.</p>
+  <p>A <a href="http://info.cern.ch/hypertext/WWW/TheProject.html">link to the first web page</a>.</p>
 </body>
 </html>
 )HTML";
 
+constexpr int kTimeoutSeconds = 10;
+constexpr size_t kMaxResponseBytes = 20 * 1024 * 1024;
+
+#ifdef _WIN32
+using socket_t = SOCKET;
+const socket_t kBadSocket = INVALID_SOCKET;
+void close_socket(socket_t s) { closesocket(s); }
+#else
+using socket_t = int;
+const socket_t kBadSocket = -1;
+void close_socket(socket_t s) { close(s); }
+#endif
+
+bool init_sockets(std::string& err) {
+#ifdef _WIN32
+    static bool tried = false;
+    static bool ok = false;
+    if (!tried) {
+        WSADATA data;
+        ok = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+        tried = true;
+    }
+    if (!ok) err = "WSAStartup failed";
+    return ok;
+#else
+    (void)err;
+    return true;
+#endif
 }
+
+void set_timeouts(socket_t s) {
+#ifdef _WIN32
+    DWORD ms = kTimeoutSeconds * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms));
+#else
+    timeval tv{kTimeoutSeconds, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+socket_t connect_to(const std::string& host, int port, std::string& err) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    addrinfo* results = nullptr;
+    std::string port_text = std::to_string(port);
+    if (getaddrinfo(host.c_str(), port_text.c_str(), &hints, &results) != 0) {
+        err = "could not find the server " + host;
+        return kBadSocket;
+    }
+
+    socket_t s = kBadSocket;
+    for (addrinfo* a = results; a; a = a->ai_next) {
+        s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (s == kBadSocket) continue;
+        if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) break;
+        close_socket(s);
+        s = kBadSocket;
+    }
+    freeaddrinfo(results);
+
+    if (s == kBadSocket) err = "could not connect to " + host + ":" + port_text;
+    return s;
+}
+
+bool send_all(socket_t s, const std::string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        int n = send(s, data.data() + sent, (int)(data.size() - sent), 0);
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+bool receive_all(socket_t s, std::string& out, std::string& err) {
+    char buffer[16384];
+    while (true) {
+        int n = recv(s, buffer, sizeof(buffer), 0);
+        if (n == 0) return true;
+        if (n < 0) {
+            if (!out.empty()) return true;
+            err = "no response from the server";
+            return false;
+        }
+        out.append(buffer, (size_t)n);
+        if (out.size() > kMaxResponseBytes) {
+            err = "response too large";
+            return false;
+        }
+    }
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string trim(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t\r");
+    if (start == std::string::npos) return "";
+    size_t end = s.find_last_not_of(" \t\r");
+    return s.substr(start, end - start + 1);
+}
+
+std::string decode_chunked(const std::string& in) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < in.size()) {
+        size_t line_end = in.find("\r\n", pos);
+        if (line_end == std::string::npos) break;
+        size_t size = std::strtoul(in.substr(pos, line_end - pos).c_str(), nullptr, 16);
+        pos = line_end + 2;
+        if (size == 0 || pos >= in.size()) break;
+        out.append(in, pos, size);
+        pos += size + 2;
+    }
+    return out;
+}
+
+bool parse_response(const std::string& raw, HttpResponse& out, std::string& err) {
+    size_t header_end = raw.find("\r\n\r\n");
+    size_t separator = 4;
+    if (header_end == std::string::npos) {
+        header_end = raw.find("\n\n");
+        separator = 2;
+    }
+    if (header_end == std::string::npos) {
+        err = "malformed response from the server";
+        return false;
+    }
+
+    std::string head = raw.substr(0, header_end);
+    size_t line_end = head.find('\n');
+    std::string status_line = trim(head.substr(0, line_end));
+    size_t space = status_line.find(' ');
+    if (status_line.compare(0, 5, "HTTP/") != 0 || space == std::string::npos) {
+        err = "malformed status line: " + status_line;
+        return false;
+    }
+    out.status = std::atoi(status_line.c_str() + space + 1);
+
+    size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 1;
+    while (pos < head.size()) {
+        size_t end = head.find('\n', pos);
+        if (end == std::string::npos) end = head.size();
+        std::string line = head.substr(pos, end - pos);
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            out.headers[to_lower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+        }
+        pos = end + 1;
+    }
+
+    out.body = raw.substr(header_end + separator);
+    auto te = out.headers.find("transfer-encoding");
+    if (te != out.headers.end() && to_lower(te->second).find("chunked") != std::string::npos) {
+        out.body = decode_chunked(out.body);
+    } else {
+        auto cl = out.headers.find("content-length");
+        if (cl != out.headers.end()) {
+            size_t length = std::strtoul(cl->second.c_str(), nullptr, 10);
+            if (out.body.size() > length) out.body.resize(length);
+        }
+    }
+    return true;
+}
+
+bool fetch_once(const Url& url, HttpResponse& out, std::string& err) {
+    if (!init_sockets(err)) return false;
+
+    socket_t s = connect_to(url.host, url.port, err);
+    if (s == kBadSocket) return false;
+    set_timeouts(s);
+
+    std::string host = url.host;
+    if (url.port != 80) host += ":" + std::to_string(url.port);
+    std::string request = "GET " + url.path + " HTTP/1.1\r\n"
+                          "Host: " + host + "\r\n"
+                          "User-Agent: minibrowser/0.1\r\n"
+                          "Accept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
+                          "Accept-Encoding: identity\r\n"
+                          "Connection: close\r\n"
+                          "\r\n";
+
+    std::string raw;
+    bool ok = send_all(s, request) && receive_all(s, raw, err);
+    close_socket(s);
+    if (!ok) {
+        if (err.empty()) err = "connection to " + url.host + " failed";
+        return false;
+    }
+
+    out = HttpResponse{};
+    return parse_response(raw, out, err);
+}
+
+}  // namespace
 
 bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& err,
               int max_redirects) {
-    (void)max_redirects;
     err.clear();
-    final_url = url;
-    out.status = 200;
-    out.headers["content-type"] = "text/html";
-    out.body = kBuiltInPage;
-    return true;
+    Url current = url;
+
+    for (int hop = 0; hop <= max_redirects; hop++) {
+        final_url = current;
+
+        if (current.scheme == "about") {
+            out = HttpResponse{};
+            out.status = 200;
+            out.headers["content-type"] = "text/html";
+            out.body = (current.path == "blank") ? "" : kBuiltInPage;
+            return true;
+        }
+        if (current.scheme != "http") {
+            err = "secure (https://) pages are not supported yet: " + current.to_string();
+            return false;
+        }
+
+        if (!fetch_once(current, out, err)) return false;
+
+        auto location = out.headers.find("location");
+        if (out.status >= 300 && out.status < 400 && location != out.headers.end()) {
+            Url next;
+            if (!resolve_url(current, location->second, next, err)) return false;
+            current = next;
+            continue;
+        }
+        return true;
+    }
+
+    err = "too many redirects";
+    return false;
 }

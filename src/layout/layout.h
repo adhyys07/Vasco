@@ -32,6 +32,10 @@ struct RectCmd {
     uint32_t color = 0x000000;
 };
 
+struct Rect {
+    int x = 0, y = 0, w = 0, h = 0;
+};
+
 struct DisplayList {
     std::vector<RectCmd> rects;
     std::vector<TextRun> texts;

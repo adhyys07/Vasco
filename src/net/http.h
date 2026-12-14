@@ -15,6 +15,8 @@ struct HttpResponse {
 bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& err,
               int max_redirects = 5);
  
+void clear_cookies();
+
 bool http_post(const Url& url, const std::string& body, const std::string& content_type,
                const Url& referer, HttpResponse& out, Url& final_url, std::string& err,
                int max_redirects = 5);

@@ -2,6 +2,8 @@
 
 #include <SDL.h>
 
+#include <algorithm>
+
 namespace {
 
 constexpr uint32_t kToolbarBg = 0xF0F0F0;
@@ -10,16 +12,41 @@ constexpr uint32_t kFieldBg = 0xFFFFFF;
 constexpr uint32_t kFieldBorder = 0xB4B4B4;
 constexpr uint32_t kFieldFocusBorder = 0x4A90D9;
 constexpr uint32_t kButtonHoverBg = 0xE0E0E0;
+constexpr uint32_t kButtonPressedBg = 0xD4D4D4;
 constexpr uint32_t kTextColor = 0x1A1A1A;
 constexpr uint32_t kDisabledColor = 0xA8A8A8;
 constexpr uint32_t kPlaceholderColor = 0x8A8A8A;
 constexpr uint32_t kSelectionBg = 0xB3D7FF;
+constexpr uint32_t kShortcutColor = 0x6A6A6A;
+constexpr uint32_t kMenuBg = 0xFFFFFF;
+constexpr uint32_t kMenuShadow = 0xCFCFCF;
+constexpr uint32_t kMenuHoverBg = 0xEDEDED;
+constexpr uint32_t kMenuRule = 0xE0E0E0;
+constexpr uint32_t kZoomButtonBg = 0xF0F0F0;
+constexpr uint32_t kBadgeBg = 0xE8F0FE;
+constexpr uint32_t kBadgeHoverBg = 0xD2E3FC;
+constexpr uint32_t kBadgeText = 0x1A4F9C;
+constexpr uint32_t kBookmarkOn = 0xD93025;
+constexpr uint32_t kBookmarkOff = 0xB0B0B0;
 
 constexpr int kFieldPadding = 6;
 constexpr int kButtonSize = 28;
 constexpr int kReloadWidth = 56;
 constexpr int kGap = 6;
 constexpr int kGoWidth = 40;
+constexpr int kStarWidth = 26;
+constexpr int kBadgeWidth = 50;
+constexpr int kMenuWidth = 300;
+constexpr int kMenuRowHeight = 32;
+constexpr int kMenuRuleHeight = 9;
+
+const char* const kBackGlyph = "\xE2\x86\x90";
+const char* const kForwardGlyph = "\xE2\x86\x92";
+const char* const kHomeGlyph = "\xE2\x8C\x82";
+const char* const kMenuGlyph = "\xE2\x89\xA1";
+const char* const kHeartGlyph = "\xE2\x99\xA5";
+const char* const kMinusGlyph = "\xE2\x88\x92";
+const char* const kFullScreenGlyph = "\xE2\x96\xA1";
 
 FontKey ui_font() {
     FontKey font;
@@ -129,6 +156,7 @@ void Chrome::focus() {
     focused_ = true;
     all_selected_ = !text_.empty();
     caret_ = text_.size();
+    close_menu();
     SDL_StartTextInput();
 }
 
@@ -141,22 +169,117 @@ void Chrome::blur() {
 }
 
 void Chrome::place(int width) {
+    width_ = width;
     int y = (kToolbarHeight - kButtonSize) / 2;
-    back_ = Rect{8, y, kButtonSize, kButtonSize};
-    reload_ = Rect{back_.x + back_.w + 4, y, kReloadWidth, kButtonSize};
-    go_ = Rect{width - 8 - kGoWidth, y, kGoWidth, kButtonSize};
-    int field_x = reload_.x + reload_.w + kGap;
-    int field_w = go_.x - kGap - field_x;
-    if (field_w < 60) field_w = 60;
+    int x = 8;
+    back_ = Rect{x, y, kButtonSize, kButtonSize};
+    x += kButtonSize + 2;
+    forward_ = Rect{x, y, kButtonSize, kButtonSize};
+    x += kButtonSize + 2;
+    reload_ = Rect{x, y, kReloadWidth, kButtonSize};
+    x += kReloadWidth + 2;
+    if (show_home_) {
+        home_ = Rect{x, y, kButtonSize, kButtonSize};
+        x += kButtonSize + 2;
+    } else {
+        home_ = Rect{};
+    }
+
+    menu_ = Rect{width - 8 - kButtonSize, y, kButtonSize, kButtonSize};
+    go_ = Rect{menu_.x - 4 - kGoWidth, y, kGoWidth, kButtonSize};
+    int field_x = x + kGap;
+    int field_w = std::max(120, go_.x - kGap - field_x);
     field_ = Rect{field_x, y, field_w, kButtonSize};
+
+    star_ = Rect{field_.x + field_.w - 2 - kStarWidth, y + 2, kStarWidth, kButtonSize - 4};
+    if (zoom_ != default_zoom_) {
+        zoom_badge_ = Rect{star_.x - 4 - kBadgeWidth, y + 4, kBadgeWidth, kButtonSize - 8};
+    } else {
+        zoom_badge_ = Rect{};
+    }
+}
+
+void Chrome::place_menu() {
+    rows_.clear();
+    auto add = [&](ChromeAction action, const char* label, const char* keys) {
+        MenuRow row;
+        row.action = action;
+        row.label = label;
+        row.shortcut = keys;
+        rows_.push_back(row);
+    };
+    auto rule = [&]() {
+        MenuRow row;
+        row.separator = true;
+        rows_.push_back(row);
+    };
+
+    MenuRow zoom;
+    zoom.zoom_row = true;
+    zoom.label = "Zoom";
+    rows_.push_back(zoom);
+    rule();
+    add(ChromeAction::Find, "Find on page", "Ctrl+F");
+    add(ChromeAction::Bookmark, bookmarked_ ? "Remove bookmark" : "Bookmark this page", "Ctrl+D");
+    add(ChromeAction::Bookmarks, "Bookmarks", "Ctrl+Shift+O");
+    add(ChromeAction::History, "History", "Ctrl+H");
+    rule();
+    add(ChromeAction::ViewSource, "View page source", "Ctrl+U");
+    add(ChromeAction::FullScreen, "Full screen", "F11");
+    rule();
+    add(ChromeAction::Settings, "Settings", "");
+    add(ChromeAction::About, "About Vasco", "");
+    add(ChromeAction::Exit, "Exit", "");
+
+    int x = std::max(4, width_ - 8 - kMenuWidth);
+    int top = kToolbarHeight - 2;
+    int y = top + 6;
+    for (MenuRow& row : rows_) {
+        int h = row.separator ? kMenuRuleHeight : kMenuRowHeight;
+        row.box = Rect{x, y, kMenuWidth, h};
+        y += h;
+    }
+    menu_box_ = Rect{x, top, kMenuWidth, y + 6 - top};
+
+    const Rect& z = rows_[0].box;
+    zoom_full_ = Rect{z.x + z.w - 12 - 36, z.y + 3, 36, z.h - 6};
+    zoom_in_ = Rect{zoom_full_.x - 12 - 32, z.y + 3, 32, z.h - 6};
+    zoom_out_ = Rect{zoom_in_.x - 64 - 32, z.y + 3, 32, z.h - 6};
 }
 
 Chrome::Part Chrome::hit(int x, int y) const {
     if (contains(back_, x, y)) return Part::Back;
+    if (contains(forward_, x, y)) return Part::Forward;
     if (contains(reload_, x, y)) return Part::Reload;
+    if (show_home_ && contains(home_, x, y)) return Part::Home;
+    if (contains(zoom_badge_, x, y)) return Part::Zoom;
+    if (contains(star_, x, y)) return Part::Star;
     if (contains(field_, x, y)) return Part::Field;
     if (contains(go_, x, y)) return Part::Go;
+    if (contains(menu_, x, y)) return Part::Menu;
     return Part::None;
+}
+
+bool Chrome::in_menu(int x, int y) const {
+    return menu_open_ && contains(menu_box_, x, y);
+}
+
+int Chrome::menu_row_at(int x, int y) const {
+    if (!in_menu(x, y)) return -1;
+    for (size_t i = 0; i < rows_.size(); i++) {
+        if (!rows_[i].separator && contains(rows_[i].box, x, y)) return (int)i;
+    }
+    return -1;
+}
+
+int Chrome::cursor_at(int x, int y) const {
+    if (in_menu(x, y)) return menu_row_at(x, y) >= 0 ? 2 : 0;
+    Part part = hit(x, y);
+    if (part == Part::Field) return 1;
+    if (part == Part::None) return 0;
+    if (part == Part::Back && !can_go_back_) return 0;
+    if (part == Part::Forward && !can_go_forward_) return 0;
+    return 2;
 }
 
 size_t Chrome::caret_at(int x, FontMetrics& metrics) const {
@@ -173,14 +296,49 @@ size_t Chrome::caret_at(int x, FontMetrics& metrics) const {
     return text_.size();
 }
 
+ChromeAction Chrome::menu_click(int x, int y) {
+    if (!in_menu(x, y)) {
+        close_menu();
+        return ChromeAction::None;
+    }
+    int index = menu_row_at(x, y);
+    if (index < 0) return ChromeAction::None;
+    const MenuRow& row = rows_[index];
+    if (row.zoom_row) {
+        if (contains(zoom_out_, x, y)) return ChromeAction::ZoomOut;
+        if (contains(zoom_in_, x, y)) return ChromeAction::ZoomIn;
+        if (contains(zoom_full_, x, y)) {
+            close_menu();
+            return ChromeAction::FullScreen;
+        }
+        return ChromeAction::None;
+    }
+    ChromeAction action = row.action;
+    close_menu();
+    return action;
+}
+
 ChromeAction Chrome::click(int x, int y, FontMetrics& metrics) {
-    switch (hit(x, y)) {
+    if (menu_open_) return menu_click(x, y);
+
+    Part part = hit(x, y);
+    if (focused_ && part != Part::Field && part != Part::Go) blur();
+    switch (part) {
         case Part::Back:
-            if (focused_) blur();
             return can_go_back_ ? ChromeAction::Back : ChromeAction::None;
+        case Part::Forward:
+            return can_go_forward_ ? ChromeAction::Forward : ChromeAction::None;
         case Part::Reload:
-            if (focused_) blur();
             return ChromeAction::Reload;
+        case Part::Home:
+            return ChromeAction::Home;
+        case Part::Zoom:
+            return ChromeAction::ZoomReset;
+        case Part::Star:
+            return ChromeAction::Bookmark;
+        case Part::Menu:
+            open_menu();
+            return ChromeAction::None;
         case Part::Go:
             focused_ = false;
             all_selected_ = false;
@@ -195,17 +353,24 @@ ChromeAction Chrome::click(int x, int y, FontMetrics& metrics) {
             }
             return ChromeAction::None;
         case Part::None:
-            if (focused_) blur();
             return ChromeAction::None;
     }
     return ChromeAction::None;
 }
 
 bool Chrome::hover(int x, int y) {
-    Part part = (y < kToolbarHeight) ? hit(x, y) : Part::None;
-    if (part == hovered_) return false;
-    hovered_ = part;
-    return true;
+    bool changed = false;
+    int row = in_menu(x, y) ? menu_row_at(x, y) : -1;
+    if (row != menu_hover_) {
+        menu_hover_ = row;
+        changed = true;
+    }
+    Part part = (y >= 0 && y < kToolbarHeight) ? hit(x, y) : Part::None;
+    if (part != hovered_) {
+        hovered_ = part;
+        changed = true;
+    }
+    return changed;
 }
 
 void Chrome::clear_selection_text() {
@@ -315,19 +480,33 @@ DisplayList Chrome::build(int width, FontMetrics& metrics) {
         if (enabled && hovered_ == part) push_rect(dl, r, kButtonHoverBg);
         push_centered(dl, label, r, font, enabled ? kTextColor : kDisabledColor, metrics);
     };
-    button(back_, "\xE2\x86\x90", Part::Back, can_go_back_);
+    button(back_, kBackGlyph, Part::Back, can_go_back_);
+    button(forward_, kForwardGlyph, Part::Forward, can_go_forward_);
     button(reload_, "Reload", Part::Reload, true);
+    if (show_home_) button(home_, kHomeGlyph, Part::Home, true);
     button(go_, "Go", Part::Go, true);
+    if (menu_open_) push_rect(dl, menu_, kButtonPressedBg);
+    button(menu_, kMenuGlyph, Part::Menu, true);
 
     push_rect(dl, field_, kFieldBg);
     push_border(dl, field_, focused_ ? kFieldFocusBorder : kFieldBorder);
 
+    if (zoom_badge_.w > 0) {
+        push_rect(dl, zoom_badge_, hovered_ == Part::Zoom ? kBadgeHoverBg : kBadgeBg);
+        FontKey small = font;
+        small.px = 13;
+        push_centered(dl, std::to_string(zoom_) + "%", zoom_badge_, small, kBadgeText, metrics);
+    }
+    if (hovered_ == Part::Star) push_rect(dl, star_, kButtonHoverBg);
+    push_centered(dl, kHeartGlyph, star_, font, bookmarked_ ? kBookmarkOn : kBookmarkOff, metrics);
+
     int inner_x = field_.x + kFieldPadding;
-    int inner_w = field_.w - 2 * kFieldPadding;
+    int text_right = (zoom_badge_.w > 0 ? zoom_badge_.x : star_.x) - 4;
+    int inner_w = std::max(10, text_right - inner_x);
     int y = text_top(field_, font, metrics);
 
     if (text_.empty() && !focused_) {
-        push_text(dl, "Enter a web address", inner_x, y, font, kPlaceholderColor, metrics);
+        push_text(dl, "Search or enter web address", inner_x, y, font, kPlaceholderColor, metrics);
         return dl;
     }
 
@@ -344,6 +523,50 @@ DisplayList Chrome::build(int width, FontMetrics& metrics) {
     if (focused_ && !all_selected_) {
         int caret_x = inner_x + metrics.measure(text_.substr(start, caret_ - start), font);
         push_rect(dl, Rect{caret_x, field_.y + 5, 1, field_.h - 10}, kTextColor);
+    }
+    return dl;
+}
+
+DisplayList Chrome::build_menu(FontMetrics& metrics) {
+    DisplayList dl;
+    if (!menu_open_) return dl;
+    place_menu();
+
+    FontKey font = ui_font();
+    font.px = 14;
+    FontKey small = font;
+    small.px = 13;
+
+    push_rect(dl, Rect{menu_box_.x + 2, menu_box_.y + 3, menu_box_.w, menu_box_.h}, kMenuShadow);
+    push_rect(dl, menu_box_, kMenuBg);
+    push_border(dl, menu_box_, kFieldBorder);
+
+    for (size_t i = 0; i < rows_.size(); i++) {
+        const MenuRow& row = rows_[i];
+        const Rect& box = row.box;
+        if (row.separator) {
+            push_rect(dl, Rect{box.x + 8, box.y + box.h / 2, box.w - 16, 1}, kMenuRule);
+            continue;
+        }
+        if (row.zoom_row) {
+            push_text(dl, row.label, box.x + 16, text_top(box, font, metrics), font, kTextColor, metrics);
+            push_rect(dl, zoom_out_, kZoomButtonBg);
+            push_centered(dl, kMinusGlyph, zoom_out_, font, kTextColor, metrics);
+            push_rect(dl, zoom_in_, kZoomButtonBg);
+            push_centered(dl, "+", zoom_in_, font, kTextColor, metrics);
+            Rect percent{zoom_out_.x + zoom_out_.w, box.y, zoom_in_.x - (zoom_out_.x + zoom_out_.w), box.h};
+            push_centered(dl, std::to_string(zoom_) + "%", percent, font, kTextColor, metrics);
+            push_rect(dl, zoom_full_, kZoomButtonBg);
+            push_centered(dl, kFullScreenGlyph, zoom_full_, font, kTextColor, metrics);
+            continue;
+        }
+        if ((int)i == menu_hover_) push_rect(dl, box, kMenuHoverBg);
+        push_text(dl, row.label, box.x + 16, text_top(box, font, metrics), font, kTextColor, metrics);
+        if (!row.shortcut.empty()) {
+            int w = metrics.measure(row.shortcut, small);
+            push_text(dl, row.shortcut, box.x + box.w - 16 - w, text_top(box, small, metrics), small,
+                      kShortcutColor, metrics);
+        }
     }
     return dl;
 }

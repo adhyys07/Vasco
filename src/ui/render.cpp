@@ -484,6 +484,13 @@ void Renderer::set_title(const std::string& title) {
     if (impl_->window) SDL_SetWindowTitle(impl_->window, title.c_str());
 }
 
+bool Renderer::toggle_fullscreen() {
+    if (!impl_->window) return false;
+    bool on = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+    SDL_SetWindowFullscreen(impl_->window, on ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+    return !on;
+}
+
 void Renderer::set_images(ImageStore* images) {
     impl_->images = images;
 }

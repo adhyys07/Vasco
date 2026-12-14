@@ -1,41 +1,87 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "layout/layout.h"
 
 constexpr int kToolbarHeight = 40;
 
-enum class ChromeAction { None, Navigate, Back, Reload };
+enum class ChromeAction {
+    None,
+    Navigate,
+    Back,
+    Forward,
+    Reload,
+    Home,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Bookmark,
+    Find,
+    Bookmarks,
+    History,
+    ViewSource,
+    FullScreen,
+    Settings,
+    About,
+    Exit
+};
 
 class Chrome {
 public:
     void set_url(const std::string& url);
     void set_can_go_back(bool can_go_back) { can_go_back_ = can_go_back; }
+    void set_can_go_forward(bool can_go_forward) { can_go_forward_ = can_go_forward; }
+    void set_zoom(int zoom, int default_zoom) {
+        zoom_ = zoom;
+        default_zoom_ = default_zoom;
+    }
+    void set_bookmarked(bool bookmarked) { bookmarked_ = bookmarked; }
+    void set_show_home(bool show) { show_home_ = show; }
 
     bool focused() const { return focused_; }
     const std::string& text() const { return text_; }
     void focus();
     void blur();
 
+    bool menu_open() const { return menu_open_; }
+    void open_menu() {
+        menu_open_ = true;
+        menu_hover_ = -1;
+    }
+    void close_menu() {
+        menu_open_ = false;
+        menu_hover_ = -1;
+    }
+    bool in_menu(int x, int y) const;
+
     ChromeAction click(int x, int y, FontMetrics& metrics);
     bool hover(int x, int y);
-    int cursor_at(int x, int y) const {
-        Part part = hit(x, y);
-        if (part == Part::Field) return 1;
-        if (part == Part::None || (part == Part::Back && !can_go_back_)) return 0;
-        return 2;
-    }
+    int cursor_at(int x, int y) const;
     ChromeAction key_down(int key, bool ctrl);
     void text_input(const std::string& utf8);
 
     DisplayList build(int width, FontMetrics& metrics);
+    DisplayList build_menu(FontMetrics& metrics);
 
 private:
-    enum class Part { None, Back, Reload, Field, Go };
+    enum class Part { None, Back, Forward, Reload, Home, Field, Zoom, Star, Go, Menu };
+
+    struct MenuRow {
+        ChromeAction action = ChromeAction::None;
+        std::string label;
+        std::string shortcut;
+        bool separator = false;
+        bool zoom_row = false;
+        Rect box;
+    };
 
     void place(int width);
+    void place_menu();
     Part hit(int x, int y) const;
+    int menu_row_at(int x, int y) const;
+    ChromeAction menu_click(int x, int y);
     size_t caret_at(int x, FontMetrics& metrics) const;
     void insert(const std::string& utf8);
     void clear_selection_text();
@@ -47,6 +93,16 @@ private:
     bool focused_ = false;
     bool all_selected_ = false;
     bool can_go_back_ = false;
+    bool can_go_forward_ = false;
+    bool bookmarked_ = false;
+    bool show_home_ = true;
+    int zoom_ = 100;
+    int default_zoom_ = 100;
+    bool menu_open_ = false;
+    int menu_hover_ = -1;
+    int width_ = 0;
     Part hovered_ = Part::None;
-    Rect back_, reload_, field_, go_;
+    Rect back_, forward_, reload_, home_, field_, zoom_badge_, star_, go_, menu_;
+    Rect menu_box_, zoom_out_, zoom_in_, zoom_full_;
+    std::vector<MenuRow> rows_;
 };

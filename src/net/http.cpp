@@ -693,3 +693,9 @@ bool http_post(const Url& url, const std::string& body, const std::string& conte
     return http_request("POST", url, body, content_type, &referer, out, final_url, err,
                         max_redirects);
 }
+
+void clear_cookies() {
+    std::lock_guard<std::mutex> lock(cookie_mutex());
+    cookie_jar().clear();
+    save_cookies();
+}

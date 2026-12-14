@@ -28,6 +28,8 @@ add_executable(minibrowser
   src/ui/render.cpp
   src/ui/chrome.cpp
   src/ui/images.cpp
+  src/ui/findbar.cpp
+  src/ui/settings.cpp
 
   src/js/js.cpp
   src/js/prelude.cpp

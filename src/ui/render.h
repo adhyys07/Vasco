@@ -23,6 +23,7 @@ public:
     bool save_screenshot(const std::string& path);
     void end_frame();
     void set_title(const std::string& title);
+    bool toggle_fullscreen();
     void window_size(int& width, int& height) const;
 
     void set_images(ImageStore* images);

@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <string>
@@ -21,8 +23,10 @@
 #include "net/http.h"
 #include "net/url.h"
 #include "ui/chrome.h"
+#include "ui/findbar.h"
 #include "ui/images.h"
 #include "ui/render.h"
+#include "ui/settings.h"
 #include "js/js.h"
 #include "ext/extensions.h"
 
@@ -418,6 +422,193 @@ constexpr int kStylesheetBudget = 30;
 constexpr int kMaxImportDepth = 3;
 constexpr int kMaxRefreshHops = 3;
 
+Url about_url(const std::string& name) {
+    Url url;
+    url.scheme = "about";
+    url.host.clear();
+    url.port = 0;
+    url.path = name;
+    return url;
+}
+
+// What the address bar treats as an address; anything else is searched for. "?text" always searches.
+bool looks_like_address(const std::string& typed) {
+    std::string t = trim(typed);
+    if (t.empty() || t[0] == '?') return false;
+    if (t.find("://") != std::string::npos || lower(t.substr(0, 6)) == "about:") return true;
+    if (t.find_first_of(" \t") != std::string::npos) return false;
+    std::string host = lower(t.substr(0, t.find_first_of("/?#")));
+    if (host.rfind("localhost", 0) == 0) return true;
+    size_t dot = host.find('.');
+    return dot != std::string::npos && dot > 0 && dot + 1 < host.size();
+}
+
+// The page is laid out in CSS pixels; zoom scales it to screen pixels when it is drawn.
+DisplayList scale_list(const DisplayList& in, int zoom) {
+    double z = zoom / 100.0;
+    auto at = [z](int v) { return (int)std::lround(v * z); };
+    auto span = [&](int start, int size) { return size > 0 ? std::max(1, at(start + size) - at(start)) : 0; };
+
+    DisplayList out;
+    out.background = in.background;
+    out.height = at(in.height);
+    out.rects.reserve(in.rects.size());
+    for (RectCmd r : in.rects) {
+        int w = span(r.x, r.w);
+        int h = span(r.y, r.h);
+        r.x = at(r.x);
+        r.y = at(r.y);
+        r.w = w;
+        r.h = h;
+        if (r.image >= 0) {
+            int tw = span(r.tile_x, r.tile_w);
+            int th = span(r.tile_y, r.tile_h);
+            r.tile_x = at(r.tile_x);
+            r.tile_y = at(r.tile_y);
+            r.tile_w = tw;
+            r.tile_h = th;
+        }
+        out.rects.push_back(r);
+    }
+    out.texts.reserve(in.texts.size());
+    for (const TextRun& t : in.texts) {
+        TextRun run = t;
+        run.x = at(t.x);
+        run.y = at(t.y);
+        run.w = at(t.w);
+        run.h = at(t.h);
+        run.font.px = std::max(1, at(t.font.px));
+        out.texts.push_back(std::move(run));
+    }
+    for (WidgetBox b : in.widgets) {
+        b.x = at(b.x);
+        b.y = at(b.y);
+        b.w = at(b.w);
+        b.h = at(b.h);
+        out.widgets.push_back(b);
+    }
+    return out;
+}
+
+const char* const kPageStyle =
+    "<style>body{font-family:arial,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;color:#202124}"
+    "h1{font-size:28px}h2{font-size:18px;margin-top:28px}.row{margin:10px 0}.muted{color:#5f6368}"
+    ".notice{background:#e6f4ea;padding:8px 12px}td{padding:4px 24px 4px 0}</style>";
+const char* const kDot = " \xC2\xB7 ";
+
+std::string checked_attr(bool on) { return on ? " checked" : ""; }
+std::string selected_attr(bool on) { return on ? " selected" : ""; }
+
+std::string plural(size_t n, const char* one, const char* many) {
+    return std::to_string(n) + " " + (n == 1 ? one : many);
+}
+
+std::string settings_page(const Settings& s, const std::string& notice) {
+    std::string html = std::string("<html><head><title>Settings</title>") + kPageStyle + "</head><body><h1>Settings</h1>";
+    if (!notice.empty()) html += "<p class=\"notice\">" + escape_html(notice) + "</p>";
+    html += "<form action=\"about:settings\" method=\"get\">"
+            "<h2>Home page</h2><div class=\"row\">Opened at startup and by the home button<br>"
+            "<input type=\"text\" name=\"home\" size=\"60\" value=\"" + escape_html(s.home_page) + "\"></div>"
+            "<div class=\"row\"><input type=\"checkbox\" name=\"home_button\" value=\"1\"" + checked_attr(s.show_home_button) +
+            "> Show the home button</div>"
+            "<h2>Search engine</h2><div class=\"row\">Used for searches typed in the address bar<br><select name=\"search\">";
+    for (const SearchEngine& engine : search_engines()) {
+        html += "<option value=\"" + engine.id + "\"" + selected_attr(engine.id == s.search_engine) + ">" +
+                escape_html(engine.name) + "</option>";
+    }
+    html += "</select></div><h2>Appearance</h2><div class=\"row\">Default zoom<br><select name=\"zoom\">";
+    for (int level : zoom_levels()) {
+        html += "<option value=\"" + std::to_string(level) + "\"" + selected_attr(level == s.default_zoom) + ">" +
+                std::to_string(level) + "%</option>";
+    }
+    html += "</select></div><div class=\"row\"><input type=\"checkbox\" name=\"link_preview\" value=\"1\"" +
+            checked_attr(s.show_link_preview) + "> Show a link's address at the bottom of the window</div>"
+            "<div class=\"row\"><button type=\"submit\" name=\"save\" value=\"1\">Save settings</button></div></form>"
+            "<h2>Privacy</h2>"
+            "<div class=\"row\"><a href=\"about:settings?clear_history=1\">Clear browsing history</a> <span class=\"muted\">(" +
+            plural(s.history.size(), "page", "pages") + ")</span></div>"
+            "<div class=\"row\"><a href=\"about:settings?clear_cookies=1\">Clear cookies</a> <span class=\"muted\">(signs you out of sites)</span></div>"
+            "<div class=\"row\"><a href=\"about:settings?clear_zoom=1\">Reset zoom on all sites</a> <span class=\"muted\">(" +
+            plural(s.site_zoom.size(), "site", "sites") + ")</span></div>"
+            "<h2>More</h2><div class=\"row\"><a href=\"about:bookmarks\">Bookmarks</a>" + kDot +
+            "<a href=\"about:history\">History</a>" + kDot + "<a href=\"about:vasco\">About Vasco</a></div></body></html>";
+    return html;
+}
+
+std::string history_page(const Settings& s) {
+    std::string html = std::string("<html><head><title>History</title>") + kPageStyle + "</head><body><h1>History</h1>";
+    if (s.history.empty()) {
+        html += "<p class=\"muted\">Pages you visit will show up here.</p>";
+    } else {
+        html += "<p><a href=\"about:history?clear=1\">Clear browsing history</a></p>";
+    }
+    std::string last_day;
+    int shown = 0;
+    for (auto it = s.history.rbegin(); it != s.history.rend() && shown < 500; ++it, ++shown) {
+        std::time_t when = (std::time_t)it->time;
+        std::tm local = *std::localtime(&when);
+        char day[64];
+        char clock[16];
+        std::strftime(day, sizeof(day), "%A, %d %B %Y", &local);
+        std::strftime(clock, sizeof(clock), "%H:%M", &local);
+        if (last_day != day) {
+            html += "<h2>" + std::string(day) + "</h2>";
+            last_day = day;
+        }
+        std::string title = it->title.empty() ? it->url : it->title;
+        html += "<div class=\"row\"><span class=\"muted\">" + std::string(clock) + "</span>  <a href=\"" +
+                escape_html(it->url) + "\">" + escape_html(title) + "</a>  <a class=\"muted\" href=\"about:history?remove=" +
+                url_encode(it->url) + "\">remove</a></div>";
+    }
+    html += "</body></html>";
+    return html;
+}
+
+std::string bookmarks_page(const Settings& s) {
+    std::string html = std::string("<html><head><title>Bookmarks</title>") + kPageStyle + "</head><body><h1>Bookmarks</h1>";
+    if (s.bookmarks.empty()) {
+        html += "<p class=\"muted\">No bookmarks yet. Press Ctrl+D, or click the heart in the address bar, to bookmark a page.</p>";
+    }
+    for (const Bookmark& b : s.bookmarks) {
+        std::string title = b.title.empty() ? b.url : b.title;
+        html += "<div class=\"row\"><a href=\"" + escape_html(b.url) + "\">" + escape_html(title) +
+                "</a><br><span class=\"muted\">" + escape_html(b.url) + "</span>  <a class=\"muted\" href=\"about:bookmarks?remove=" +
+                url_encode(b.url) + "\">remove</a></div>";
+    }
+    html += "</body></html>";
+    return html;
+}
+
+std::string about_page() {
+    static const char* const keys[][2] = {
+        {"Ctrl +  /  Ctrl -", "Zoom in / out (also Ctrl + mouse wheel)"},
+        {"Ctrl 0", "Reset zoom"},
+        {"Ctrl F,  F3,  Shift F3", "Find on page, next match, previous match"},
+        {"Ctrl L,  Alt D,  F6", "Go to the address bar"},
+        {"Alt Left  /  Alt Right", "Back / forward"},
+        {"Alt Home", "Home page"},
+        {"F5,  Ctrl R", "Reload"},
+        {"Ctrl D", "Bookmark this page"},
+        {"Ctrl Shift O", "Bookmarks"},
+        {"Ctrl H", "History"},
+        {"Ctrl U", "View page source"},
+        {"F11", "Full screen"},
+        {"Alt F,  Alt E", "Open the menu"},
+        {"Ctrl Shift Delete", "Clear browsing data"},
+    };
+    std::string html = std::string("<html><head><title>About Vasco</title>") + kPageStyle +
+                       "</head><body><h1>Vasco</h1>"
+                       "<p>A web browser built from scratch in C++17, for learning. It uses SDL2, SDL2_ttf, "
+                       "SDL2_image, OpenSSL, QuickJS-ng and zlib.</p>"
+                       "<p><a href=\"about:settings\">Settings</a>" + kDot + "<a href=\"about:bookmarks\">Bookmarks</a>" + kDot +
+                       "<a href=\"about:history\">History</a></p><h2>Keyboard shortcuts</h2><table>";
+    for (const auto& key : keys) {
+        html += std::string("<tr><td><b>") + key[0] + "</b></td><td>" + key[1] + "</td></tr>";
+    }
+    html += "</table></body></html>";
+    return html;
+}
+
 struct Browser {
     Renderer renderer;
     Chrome chrome;
@@ -453,6 +644,21 @@ struct Browser {
     bool https_fallback = false;  // the address had no scheme: https first, http if that fails
     bool trusted_page = false;    // a page Vasco wrote itself (may use vasco-open: links)
     JsEngine js;
+    Settings settings;
+    int zoom = 100;
+    int layout_generation = 0;
+    DisplayList zoomed_list;
+    int zoomed_generation = -1;
+    int zoomed_zoom = -1;
+    std::vector<Url> forward_history;
+    std::string page_source;
+    std::string hovered_link;
+    FindBar find_bar;
+    struct FindMatch {
+        std::vector<Rect> boxes;
+    };
+    std::vector<FindMatch> find_matches;
+    int find_current = -1;
 
     bool fetch_css(const Url& url, std::string& css, int& budget) {
         std::string key = url.to_string();
@@ -557,6 +763,8 @@ struct Browser {
         if (w <= 0) w = 1024;
         h -= kToolbarHeight;
         if (h < 0) h = 0;
+        w = std::max(1, w * 100 / zoom);
+        h = h * 100 / zoom;
     }
 
     void load(const Url& start, bool push_history, const FormSubmission* form = nullptr) {
@@ -565,6 +773,14 @@ struct Browser {
         for (int hop = 0;; hop++) {
             chrome.set_url(url.to_string());
             paint();
+
+            std::string internal;
+            Url internal_url;
+            if (url.scheme == "about" && internal_page(url, trusted_page, internal, internal_url)) {
+                show(internal, internal_url, push_history);
+                trusted_page = true;
+                break;
+            }
 
             HttpResponse response;
             Url final_url;
@@ -586,6 +802,9 @@ struct Browser {
                 trusted_page = true;
             } else if (ok) {
                 show(response.body, final_url, push_history);
+                if (final_url.scheme == "http" || final_url.scheme == "https") {
+                    settings.add_history(final_url.to_string(), page_title);
+                }
             } else {
                 std::printf("load failed: %s\n", err.c_str());
                 show(error_page(err, url.to_string()), url, push_history);
@@ -614,9 +833,16 @@ struct Browser {
             focused_control = nullptr;
             SDL_StopTextInput();
         }
-        if (push_history && has_page) history.push_back(current);
+        if (push_history && has_page) {
+            history.push_back(current);
+            forward_history.clear();
+        }
         current = url;
         has_page = true;
+        page_source = html;
+        zoom = settings.zoom_for(url.host);
+        find_current = -1;
+        hovered_link.clear();
 
         styles.clear();
         display_list = DisplayList{};
@@ -639,6 +865,9 @@ struct Browser {
         extensions.set_tab(current, page_title);
         chrome.set_url(current.to_string());
         chrome.set_can_go_back(!history.empty());
+        chrome.set_can_go_forward(!forward_history.empty());
+        chrome.set_zoom(zoom, settings.default_zoom);
+        chrome.set_bookmarked(settings.is_bookmarked(current.to_string()));
         scroll = 0;
         styled_width = styled_height = -1;
         css_cache.clear();
@@ -656,6 +885,17 @@ struct Browser {
     }
 
     void navigate(const std::string& typed) {
+        std::string text = trim(typed);
+        if (!looks_like_address(text)) {
+            std::string query = (!text.empty() && text[0] == '?') ? trim(text.substr(1)) : text;
+            Url search;
+            std::string search_err;
+            if (!query.empty() && parse_url(settings.search_url(query), search, search_err)) {
+                load(search, true);
+                return;
+            }
+        }
+
         Url url;
         std::string err;
         if (parse_url(typed, url, err)) {
@@ -1014,6 +1254,8 @@ struct Browser {
             refresh_image_refs();
         }
         display_list = layout_document(document.get(), styles, w, renderer, focused_control, &image_map);
+        layout_generation++;
+        if (find_bar.is_open()) refresh_find(false);
         clamp_scroll();
         needs_paint = true;
     }
@@ -1065,12 +1307,18 @@ struct Browser {
 
     void update_cursor() {
         if (mouse_x < 0 || mouse_y < 0) return;
-        if (mouse_y < kToolbarHeight) {
+        if (mouse_y < kToolbarHeight || chrome.in_menu(mouse_x, mouse_y)) {
             int part = chrome.cursor_at(mouse_x, mouse_y);
             renderer.set_cursor(part == 1 ? Cursor::Text : part == 2 ? Cursor::Pointer : Cursor::Default);
+            set_hovered_link("");
             return;
         }
-        Hit hit = hit_test(mouse_x, mouse_y - kToolbarHeight + scroll);
+        if (find_bar.contains(mouse_x, mouse_y)) {
+            renderer.set_cursor(find_bar.over_field(mouse_x, mouse_y) ? Cursor::Text : Cursor::Pointer);
+            set_hovered_link("");
+            return;
+        }
+        Hit hit = hit_test(to_css(mouse_x), to_css(mouse_y - kToolbarHeight) + scroll);
         auto found = hit.node ? styles.find(hit.node) : styles.end();
         const ComputedStyle* s = found == styles.end() ? nullptr : &found->second;
         Cursor cursor = s ? s->cursor : Cursor::Auto;
@@ -1090,6 +1338,7 @@ struct Browser {
             }
         }
         renderer.set_cursor(cursor, custom, s ? s->cursor_hot_x : 0, s ? s->cursor_hot_y : 0);
+        set_hovered_link(hit.widget ? "" : hit.href.empty() ? link_href(hit.node) : hit.href);
     }
 
     void mouse_moved(int x, int y) {
@@ -1127,7 +1376,26 @@ struct Browser {
                 break;
             }
             case ChromeAction::Back: back(); break;
+            case ChromeAction::Forward: forward(); break;
             case ChromeAction::Reload: load(current, false); break;
+            case ChromeAction::Home: go_home(); break;
+            case ChromeAction::ZoomIn: zoom_step(1); break;
+            case ChromeAction::ZoomOut: zoom_step(-1); break;
+            case ChromeAction::ZoomReset: set_zoom(settings.default_zoom); break;
+            case ChromeAction::Bookmark: toggle_bookmark(); break;
+            case ChromeAction::Find: open_find(); break;
+            case ChromeAction::Bookmarks: open_internal("bookmarks"); break;
+            case ChromeAction::History: open_internal("history"); break;
+            case ChromeAction::Settings: open_internal("settings"); break;
+            case ChromeAction::About: open_internal("vasco"); break;
+            case ChromeAction::ViewSource: view_source(); break;
+            case ChromeAction::FullScreen: renderer.toggle_fullscreen(); break;
+            case ChromeAction::Exit: {
+                SDL_Event quit{};
+                quit.type = SDL_QUIT;
+                SDL_PushEvent(&quit);
+                break;
+            }
             case ChromeAction::None: break;
         }
         needs_paint = true;
@@ -1135,6 +1403,7 @@ struct Browser {
 
     void focus_control(const Node* node) {
         if (chrome.focused()) chrome.blur();
+        find_bar.blur();
         focused_control = node;
         SDL_StartTextInput();
         relayout();
@@ -1256,6 +1525,17 @@ struct Browser {
     }
 
     void click(int mouse_x, int mouse_y) {
+        if (chrome.menu_open()) {
+            handle(chrome.click(mouse_x, mouse_y, renderer));
+            return;
+        }
+        if (find_bar.contains(mouse_x, mouse_y)) {
+            if (chrome.focused()) chrome.blur();
+            blur_control();
+            find_action(find_bar.click(mouse_x, mouse_y));
+            return;
+        }
+        find_bar.blur();
         if (mouse_y < kToolbarHeight) {
             if (focused_control) {
                 focused_control = nullptr;
@@ -1270,8 +1550,8 @@ struct Browser {
             needs_paint = true;
         }
 
-        int doc_y = mouse_y - kToolbarHeight + scroll;
-        Hit hit = hit_test(mouse_x, doc_y);
+        int doc_y = to_css(mouse_y - kToolbarHeight) + scroll;
+        Hit hit = hit_test(to_css(mouse_x), doc_y);
         if (hit.widget) {
             activate(hit.box);
             return;
@@ -1315,7 +1595,418 @@ struct Browser {
         if (history.empty()) return;
         Url previous = history.back();
         history.pop_back();
+        if (has_page) forward_history.push_back(current);
         load(previous, false);
+    }
+
+    void forward() {
+        if (forward_history.empty()) return;
+        Url next = forward_history.back();
+        forward_history.pop_back();
+        if (has_page) history.push_back(current);
+        load(next, false);
+    }
+
+    void go_home() {
+        navigate(settings.home_page.empty() ? "about:vasco" : settings.home_page);
+    }
+
+    void open_internal(const std::string& name) {
+        chrome.close_menu();
+        load(about_url(name), true);
+    }
+
+    void focus_address() {
+        blur_control();
+        find_bar.blur();
+        chrome.close_menu();
+        chrome.focus();
+        needs_paint = true;
+    }
+
+    int to_css(int device) const { return device * 100 / zoom; }
+
+    void set_zoom(int percent) {
+        percent = std::max(25, std::min(500, percent));
+        if (percent == zoom) return;
+        double anchor = display_list.height > 0 ? (double)scroll / display_list.height : 0;
+        zoom = percent;
+        if (current.scheme == "http" || current.scheme == "https") settings.set_site_zoom(current.host, zoom);
+        chrome.set_zoom(zoom, settings.default_zoom);
+        relayout();
+        scroll = (int)std::lround(anchor * display_list.height);
+        clamp_scroll();
+        update_cursor();
+        needs_paint = true;
+    }
+
+    void zoom_step(int direction) { set_zoom(next_zoom(zoom, direction)); }
+
+    const DisplayList& page_list() {
+        if (zoom == 100) return display_list;
+        if (zoomed_generation != layout_generation || zoomed_zoom != zoom) {
+            zoomed_list = scale_list(display_list, zoom);
+            zoomed_generation = layout_generation;
+            zoomed_zoom = zoom;
+        }
+        return zoomed_list;
+    }
+
+    void toggle_bookmark() {
+        if (!has_page || current.scheme == "about") return;
+        settings.toggle_bookmark(current.to_string(), page_title);
+        chrome.set_bookmarked(settings.is_bookmarked(current.to_string()));
+        needs_paint = true;
+    }
+
+    void view_source() {
+        if (!has_page) return;
+        std::string address = current.to_string();
+        std::string html = "<html><head><title>Source of " + escape_html(address) +
+                           "</title></head><body><pre>" + escape_html(page_source) + "</pre></body></html>";
+        show(html, about_url("source"), true);
+        after_js();
+        needs_paint = true;
+    }
+
+    void open_find() {
+        if (chrome.focused()) chrome.blur();
+        blur_control();
+        chrome.close_menu();
+        find_bar.open();
+        refresh_find(true);
+        needs_paint = true;
+    }
+
+    void close_find() {
+        find_bar.close();
+        find_matches.clear();
+        find_current = -1;
+        needs_paint = true;
+    }
+
+    // Words are separate runs, so each line is joined back into one string before it is searched.
+    void refresh_find(bool reveal) {
+        find_matches.clear();
+        std::string needle = lower(find_bar.text());
+        if (!needle.empty()) {
+            struct Piece {
+                const TextRun* run;
+                size_t start;
+            };
+            std::string line;
+            std::vector<Piece> pieces;
+            auto search_line = [&]() {
+                std::string hay = lower(line);
+                for (size_t at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + needle.size())) {
+                    size_t end = at + needle.size();
+                    FindMatch match;
+                    for (const Piece& piece : pieces) {
+                        const TextRun& r = *piece.run;
+                        size_t from = std::max(at, piece.start);
+                        size_t to = std::min(end, piece.start + r.text.size());
+                        if (from >= to) continue;
+                        int left = from == piece.start ? 0 : renderer.measure(r.text.substr(0, from - piece.start), r.font);
+                        int right = renderer.measure(r.text.substr(0, to - piece.start), r.font);
+                        match.boxes.push_back(Rect{r.x + left, r.y, std::max(1, right - left), r.h});
+                    }
+                    if (!match.boxes.empty()) find_matches.push_back(std::move(match));
+                }
+                line.clear();
+                pieces.clear();
+            };
+            const TextRun* prev = nullptr;
+            for (const TextRun& run : display_list.texts) {
+                if (run.hidden || run.alpha == 0 || run.text.empty()) continue;
+                bool same_line = prev && run.y < prev->y + prev->h && run.y + run.h > prev->y &&
+                                 run.x >= prev->x + prev->w - 2;
+                if (!same_line) {
+                    search_line();
+                } else if (run.x > prev->x + prev->w + 1) {
+                    line += ' ';
+                }
+                pieces.push_back(Piece{&run, line.size()});
+                line += run.text;
+                prev = &run;
+            }
+            search_line();
+            std::stable_sort(find_matches.begin(), find_matches.end(), [](const FindMatch& a, const FindMatch& b) {
+                const Rect& p = a.boxes[0];
+                const Rect& q = b.boxes[0];
+                return p.y != q.y ? p.y < q.y : p.x < q.x;
+            });
+        }
+
+        int count = (int)find_matches.size();
+        if (count == 0) {
+            find_current = -1;
+        } else if (reveal || find_current < 0 || find_current >= count) {
+            find_current = 0;
+            if (reveal) {
+                for (int i = 0; i < count; i++) {
+                    if (find_matches[i].boxes[0].y >= scroll) {
+                        find_current = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (reveal) reveal_match();
+        needs_paint = true;
+    }
+
+    void reveal_match() {
+        if (find_current < 0 || find_current >= (int)find_matches.size()) return;
+        const Rect& box = find_matches[find_current].boxes[0];
+        int w = 0, h = 0;
+        viewport(w, h);
+        if (box.y < scroll || box.y + box.h > scroll + h) {
+            scroll = box.y - h / 3;
+            clamp_scroll();
+        }
+        needs_paint = true;
+    }
+
+    void find_step(int direction) {
+        int count = (int)find_matches.size();
+        if (count == 0) return;
+        find_current = find_current < 0 ? 0 : ((find_current + direction) % count + count) % count;
+        reveal_match();
+    }
+
+    void find_action(FindAction action) {
+        switch (action) {
+            case FindAction::Changed:
+                find_current = -1;
+                refresh_find(true);
+                break;
+            case FindAction::Next: find_step(1); break;
+            case FindAction::Previous: find_step(-1); break;
+            case FindAction::Close: close_find(); break;
+            case FindAction::None: break;
+        }
+        needs_paint = true;
+    }
+
+    DisplayList find_highlights() const {
+        DisplayList dl;
+        for (size_t i = 0; i < find_matches.size(); i++) {
+            bool active = (int)i == find_current;
+            for (const Rect& b : find_matches[i].boxes) {
+                RectCmd r;
+                r.x = b.x;
+                r.y = b.y;
+                r.w = b.w;
+                r.h = b.h;
+                r.color = active ? 0xFF9632 : 0xFFFF00;
+                dl.rects.push_back(r);
+            }
+        }
+        return zoom == 100 ? dl : scale_list(dl, zoom);
+    }
+
+    void set_hovered_link(const std::string& href) {
+        std::string shown;
+        if (!href.empty()) {
+            Url target;
+            std::string err;
+            if (lower(href.substr(0, 11)) != "javascript:" && resolve_url(current, href, target, err)) {
+                shown = target.to_string();
+            } else {
+                shown = href;
+            }
+        }
+        if (shown.size() > 300) shown = shown.substr(0, 300);
+        if (shown != hovered_link) {
+            hovered_link = shown;
+            needs_paint = true;
+        }
+    }
+
+    DisplayList link_preview(int w, int h) {
+        DisplayList dl;
+        FontKey font;
+        font.px = 13;
+        std::string text = hovered_link;
+        int max_w = std::max(120, w / 2);
+        if (renderer.measure(text, font) > max_w) {
+            while (!text.empty() && renderer.measure(text + "...", font) > max_w) {
+                while (!text.empty() && ((unsigned char)text.back() & 0xC0) == 0x80) text.pop_back();
+                if (!text.empty()) text.pop_back();
+            }
+            text += "...";
+        }
+        int tw = renderer.measure(text, font);
+        int th = renderer.line_height(font);
+        Rect box{0, h - th - 8, tw + 16, th + 8};
+        auto fill = [&](int x, int y, int rw, int rh, uint32_t color) {
+            RectCmd r;
+            r.x = x;
+            r.y = y;
+            r.w = rw;
+            r.h = rh;
+            r.color = color;
+            dl.rects.push_back(r);
+        };
+        fill(box.x, box.y, box.w, box.h, 0xF1F3F4);
+        fill(box.x, box.y, box.w, 1, 0xC8C8C8);
+        fill(box.x + box.w - 1, box.y, 1, box.h, 0xC8C8C8);
+        TextRun run;
+        run.text = text;
+        run.font = font;
+        run.color = 0x3C4043;
+        run.x = box.x + 8;
+        run.y = box.y + 4;
+        run.w = tw;
+        run.h = th;
+        dl.texts.push_back(run);
+        return dl;
+    }
+
+    // about:settings, about:history, about:bookmarks and about:vasco. Their ?actions run only when they
+    // come from one of these pages, so a web page cannot link to about:settings?clear_cookies=1.
+    bool internal_page(const Url& url, bool allow_actions, std::string& html, Url& shown) {
+        std::string name = lower(url.path.substr(0, url.path.find('?')));
+        bool has_query = url.path.find('?') != std::string::npos;
+        shown = about_url(name);
+        if (name == "settings" || name == "preferences") {
+            std::string notice = allow_actions && has_query ? apply_settings(url.path) : "";
+            shown = about_url("settings");
+            html = settings_page(settings, notice);
+            return true;
+        }
+        if (name == "history") {
+            if (allow_actions && query_param(url.path, "clear") == "1") {
+                settings.history.clear();
+                settings.save();
+            }
+            std::string remove = query_param(url.path, "remove");
+            if (allow_actions && !remove.empty()) settings.remove_history(remove);
+            html = history_page(settings);
+            return true;
+        }
+        if (name == "bookmarks") {
+            std::string remove = query_param(url.path, "remove");
+            if (allow_actions && !remove.empty()) settings.remove_bookmark(remove);
+            html = bookmarks_page(settings);
+            return true;
+        }
+        if (name == "vasco" || name == "help") {
+            html = about_page();
+            return true;
+        }
+        return false;
+    }
+
+    std::string apply_settings(const std::string& path) {
+        std::string notice;
+        if (query_param(path, "save") == "1") {
+            std::string home = trim(query_param(path, "home"));
+            Url check;
+            std::string err;
+            if (home.empty() || parse_url(home, check, err)) {
+                settings.home_page = home;
+                notice = "Settings saved.";
+            } else {
+                notice = "Settings saved, but the home page is not a valid address: " + err;
+            }
+            std::string engine = query_param(path, "search");
+            for (const SearchEngine& e : search_engines()) {
+                if (e.id == engine) settings.search_engine = engine;
+            }
+            int level = std::atoi(query_param(path, "zoom").c_str());
+            for (int z : zoom_levels()) {
+                if (z == level) settings.default_zoom = level;
+            }
+            settings.show_home_button = query_param(path, "home_button") == "1";
+            settings.show_link_preview = query_param(path, "link_preview") == "1";
+            chrome.set_show_home(settings.show_home_button);
+        }
+        if (query_param(path, "clear_history") == "1") {
+            settings.history.clear();
+            notice = "Browsing history cleared.";
+        }
+        if (query_param(path, "clear_cookies") == "1") {
+            clear_cookies();
+            notice = "Cookies cleared.";
+        }
+        if (query_param(path, "clear_zoom") == "1") {
+            settings.site_zoom.clear();
+            notice = "Zoom reset on all sites.";
+        }
+        settings.save();
+        return notice;
+    }
+
+    // Browser-wide keys, checked before the address bar, the find bar or the page see the key.
+    bool shortcut(SDL_Keycode key, bool ctrl, bool shift, bool alt) {
+        if (key == SDLK_ESCAPE && chrome.menu_open()) {
+            chrome.close_menu();
+            needs_paint = true;
+            return true;
+        }
+        if (ctrl && !alt) {
+            switch (key) {
+                case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS: zoom_step(1); return true;
+                case SDLK_MINUS: case SDLK_KP_MINUS: zoom_step(-1); return true;
+                case SDLK_0: case SDLK_KP_0: set_zoom(settings.default_zoom); return true;
+                case SDLK_f: open_find(); return true;
+                case SDLK_g:
+                    if (find_bar.is_open()) {
+                        find_step(shift ? -1 : 1);
+                    } else {
+                        open_find();
+                    }
+                    return true;
+                case SDLK_d: toggle_bookmark(); return true;
+                case SDLK_h: open_internal("history"); return true;
+                case SDLK_o:
+                    if (!shift) return false;
+                    open_internal("bookmarks");
+                    return true;
+                case SDLK_DELETE:
+                    if (!shift) return false;
+                    open_internal("settings");
+                    return true;
+                case SDLK_u: view_source(); return true;
+                case SDLK_r: load(current, false); return true;
+                case SDLK_l: focus_address(); return true;
+                default: break;
+            }
+        }
+        if (alt && !ctrl) {
+            switch (key) {
+                case SDLK_LEFT: back(); return true;
+                case SDLK_RIGHT: forward(); return true;
+                case SDLK_HOME: go_home(); return true;
+                case SDLK_d: focus_address(); return true;
+                case SDLK_f:
+                case SDLK_e:
+                    chrome.open_menu();
+                    needs_paint = true;
+                    return true;
+                default: break;
+            }
+        }
+        switch (key) {
+            case SDLK_F3:
+                if (find_bar.is_open()) {
+                    find_step(shift ? -1 : 1);
+                } else {
+                    open_find();
+                }
+                return true;
+            case SDLK_F5: load(current, false); return true;
+            case SDLK_F6: focus_address(); return true;
+            case SDLK_F11: renderer.toggle_fullscreen(); return true;
+            case SDLK_ESCAPE:
+                if (find_bar.is_open() && !chrome.focused() && !focused_control) {
+                    close_find();
+                    return true;
+                }
+                return false;
+            default: return false;
+        }
     }
 
     void paint(const char* screenshot = nullptr) {
@@ -1323,9 +2014,24 @@ struct Browser {
         renderer.window_size(w, h);
         renderer.begin_frame();
         Rect page{0, kToolbarHeight, w, h - kToolbarHeight};
+        int dy = kToolbarHeight - (int)std::lround(scroll * zoom / 100.0);
         renderer.fill_rect(page, display_list.background);
-        renderer.draw_list(display_list, 0, kToolbarHeight - scroll, page);
+        if (find_matches.empty()) {
+            renderer.draw_list(page_list(), 0, dy, page);
+        } else {
+            DisplayList marked = page_list();
+            DisplayList marks = find_highlights();
+            marked.rects.insert(marked.rects.end(), marks.rects.begin(), marks.rects.end());
+            renderer.draw_list(marked, 0, dy, page);
+        }
+        if (settings.show_link_preview && !hovered_link.empty()) {
+            renderer.draw_list(link_preview(w, h), 0, 0, page);
+        }
+        if (find_bar.is_open()) {
+            renderer.draw_list(find_bar.build(w, find_current, (int)find_matches.size(), renderer), 0, 0, page);
+        }
         renderer.draw_list(chrome.build(w, renderer), 0, 0, Rect{0, 0, w, kToolbarHeight});
+        if (chrome.menu_open()) renderer.draw_list(chrome.build_menu(renderer), 0, 0, Rect{0, 0, w, h});
         if (screenshot) {
             if (renderer.save_screenshot(screenshot)) {
                 std::printf("saved %s\n", screenshot);
@@ -1355,7 +2061,9 @@ void dump_page(const Url& url) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    std::string url_text = kDefaultUrl;
+    Settings startup;
+    startup.load();
+    std::string url_text = startup.home_page.empty() ? kDefaultUrl : startup.home_page;
     bool dump_only = false;
     std::string screenshot;
     std::vector<std::string> load_extensions;
@@ -1403,6 +2111,8 @@ int main(int argc, char* argv[]) {
     }
 
     Browser browser;
+    browser.settings = startup;
+    browser.chrome.set_show_home(startup.show_home_button);
     std::string init_err;
     if (!browser.renderer.init(1024, 768, init_err)) {
         std::printf("renderer unavailable: %s\n", init_err.c_str());
@@ -1479,7 +2189,11 @@ int main(int argc, char* argv[]) {
                     break;
 
                 case SDL_MOUSEWHEEL:
-                    browser.scroll_by(-event.wheel.y * kLineScroll);
+                    if (SDL_GetModState() & KMOD_CTRL) {
+                        if (event.wheel.y != 0) browser.zoom_step(event.wheel.y > 0 ? 1 : -1);
+                    } else {
+                        browser.scroll_by(-event.wheel.y * kLineScroll);
+                    }
                     browser.update_cursor();
                     break;
 
@@ -1494,6 +2208,8 @@ int main(int argc, char* argv[]) {
                     if (browser.chrome.focused()) {
                         browser.chrome.text_input(event.text.text);
                         browser.needs_paint = true;
+                    } else if (browser.find_bar.focused()) {
+                        browser.find_action(browser.find_bar.text_input(event.text.text));
                     } else {
                         browser.type_text(event.text.text);
                     }
@@ -1503,15 +2219,15 @@ int main(int argc, char* argv[]) {
                     SDL_Keycode key = event.key.keysym.sym;
                     bool ctrl = (event.key.keysym.mod & KMOD_CTRL) != 0;
                     bool alt = (event.key.keysym.mod & KMOD_ALT) != 0;
+                    bool shift = (event.key.keysym.mod & KMOD_SHIFT) != 0;
 
-                    if (browser.chrome.focused()) {
-                        browser.handle(browser.chrome.key_down(key, ctrl));
+                    if (browser.shortcut(key, ctrl, shift, alt)) break;
+                    if (browser.find_bar.focused()) {
+                        browser.find_action(browser.find_bar.key_down(key, ctrl, shift));
                         break;
                     }
-                    if ((ctrl && key == SDLK_l) || key == SDLK_F6) {
-                        browser.blur_control();
-                        browser.chrome.focus();
-                        browser.needs_paint = true;
+                    if (browser.chrome.focused()) {
+                        browser.handle(browser.chrome.key_down(key, ctrl));
                         break;
                     }
                     if (browser.focused_control) {
@@ -1533,7 +2249,7 @@ int main(int argc, char* argv[]) {
                         case SDLK_BACKSPACE: browser.back(); break;
                         case SDLK_LEFT: if (alt) browser.back(); break;
                         case SDLK_r: case SDLK_F5: browser.load(browser.current, false); break;
-                        case SDLK_q: case SDLK_ESCAPE: running = false; break;
+                        case SDLK_q: running = false; break;
                         default: break;
                     }
                     break;

@@ -116,6 +116,7 @@ struct Inline {
     std::string href;
     bool has_bg = false;
     uint32_t bg = 0xFFFFFF;
+    const Node* element = nullptr;
 };
 
 struct ListState {
@@ -329,6 +330,7 @@ private:
         in.pre = s.pre;
         in.visible = s.visible;
         in.transform = s.text_transform;
+        in.element = node;
         if (node->tag == "a" && node->attrs.count("href")) in.href = node->attr("href");
 
         bool inline_level = s.display == DisplayKind::Inline && !s.atomic;
@@ -608,6 +610,7 @@ private:
                run.font.italic == in.font.italic && run.font.mono == in.font.mono &&
                run.color == in.color && run.underline == in.underline && run.href == in.href &&
                run.hidden == !in.visible && run.has_background == in.has_bg &&
+               run.node == in.element &&
                (!in.has_bg || run.background == in.bg);
     }
 
@@ -882,6 +885,7 @@ private:
         run.has_background = in.has_bg;
         run.background = in.bg;
         run.href = in.href;
+        run.node = in.element;
         line_.push_back(std::move(run));
     }
 

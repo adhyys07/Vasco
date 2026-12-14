@@ -95,3 +95,8 @@ using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 
 StyleMap compute_styles(const Node* document, const std::vector<Stylesheet>& author_sheets,
                         int viewport_width, int viewport_height);
+
+
+bool element_matches(const Node* element, const std::vector<Selector>& selectors);
+void select_elements(const Node* root, const std::vector<Selector>& selectors, bool first_only,
+                     std::vector<const Node*>& out);

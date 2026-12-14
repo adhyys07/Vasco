@@ -26,6 +26,9 @@ add_executable(minibrowser
 
   src/ui/render.cpp
   src/ui/chrome.cpp
+
+  src/js/js.cpp
+  src/js/prelude.cpp
 )
 
 # All project headers are included src-root-relative, e.g. #include "net/url.h".
@@ -72,4 +75,19 @@ if(MSVC)
   target_compile_options(minibrowser PRIVATE /W4 /utf-8)
 else()
   target_compile_options(minibrowser PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+find_path(QUICKJS_INCLUDE_DIR NAMES quickjs.h PATH_SUFFIXES quickjs-ng quickjs)
+find_library(QUICKJS_LIBRARY NAMES qjs quickjs-ng quickjs PATH_SUFFIXES quickjs-ng quickjs)
+if(NOT QUICKJS_INCLUDE_DIR OR NOT QUICKJS_LIBRARY)
+  message(FATAL_ERROR "QuickJS not found. In an MSYS2 shell run: pacman -S mingw-w64-x86_64-quickjs-ng")
+endif()
+message(STATUS "QuickJS: ${QUICKJS_LIBRARY}")
+target_include_directories(minibrowser PRIVATE ${QUICKJS_INCLUDE_DIR})
+target_link_libraries(minibrowser PRIVATE ${QUICKJS_LIBRARY})
+
+if(MINGW)
+  target_link_options(minibrowser PRIVATE -Wl,--stack,16777216)
+elseif(MSVC)
+  target_link_options(minibrowser PRIVATE /STACK:16777216)
 endif()

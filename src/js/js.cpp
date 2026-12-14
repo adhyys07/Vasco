@@ -1,0 +1,1010 @@
+#include "js/js.h"
+
+#include <quickjs.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <deque>
+#include <iterator>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "css/cascade.h"
+#include "css/css.h"
+#include "dom/html.h"
+#include "js/prelude.h"
+#include "layout/style.h"
+#include "net/http.h"
+
+struct JsState {
+    JSRuntime* rt = nullptr;
+    JSContext* ctx = nullptr;
+    Node* document = nullptr;
+    Url url;
+    int viewport_width = 1024;
+    int viewport_height = 768;
+    std::unordered_map<const Node*, JSValue> wrappers;
+    std::vector<std::unique_ptr<Node>> detached;
+    std::unordered_set<const Node*> started_scripts;
+    std::deque<Node*> pending_scripts;
+    bool running_scripts = false;
+    int script_budget = 40;
+    bool dirty = false;
+    bool sheets_dirty = false;
+    bool has_navigation = false;
+    Url navigation;
+    std::chrono::steady_clock::time_point deadline;
+
+    ~JsState();
+    bool init(Node* doc, const Url& page_url, int width, int height);
+
+    JSValue wrap(Node* node);
+    JSValue wrap_list(const std::vector<const Node*>& nodes);
+    Node* unwrap(JSValueConst value) const;
+
+    bool connected(const Node* node) const;
+    void touch(const Node* node, bool subtree);
+    Node* adopt(std::unique_ptr<Node> node);
+    std::unique_ptr<Node> take(Node* node);
+    void insert(Node* parent, std::unique_ptr<Node> child, Node* before);
+    bool move_into(Node* parent, Node* child, Node* before);
+    void clear_children(Node* node);
+
+    void queue_scripts(Node* node);
+    void run_pending_scripts();
+    void run_script(Node* script);
+    void set_current_script(Node* script);
+
+    void arm_deadline();
+    bool evaluate(const std::string& code, const std::string& name);
+    JSValue call_global(const char* name, int argc, JSValue* argv);
+    bool fire(Node* target, const std::string& type, bool bubbles, bool cancelable);
+    void finish_entry();
+    void report_exception();
+};
+
+namespace {
+
+constexpr size_t kMemoryLimit = 256u * 1024 * 1024;
+constexpr size_t kStackLimit = 4u * 1024 * 1024;
+constexpr auto kTimeLimit = std::chrono::seconds(5);
+constexpr int kMaxJobs = 100000;
+const char* const kFragmentTag = "#document-fragment";
+
+JSClassID g_node_class = 0;
+
+JsState* state_of(JSContext* ctx) { return static_cast<JsState*>(JS_GetContextOpaque(ctx)); }
+
+std::string lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string upper(std::string s) {
+    for (char& c : s) c = (char)std::toupper((unsigned char)c);
+    return s;
+}
+
+std::string trim(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t\r\n\f");
+    if (start == std::string::npos) return "";
+    return s.substr(start, s.find_last_not_of(" \t\r\n\f") - start + 1);
+}
+
+std::string to_std(JSContext* ctx, JSValueConst value) {
+    size_t len = 0;
+    const char* s = JS_ToCStringLen(ctx, &len, value);
+    if (!s) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return "";
+    }
+    std::string out(s, len);
+    JS_FreeCString(ctx, s);
+    return out;
+}
+
+std::string arg(JSContext* ctx, int argc, JSValueConst* argv, int i) {
+    return i < argc ? to_std(ctx, argv[i]) : std::string();
+}
+
+JSValue str(JSContext* ctx, const std::string& s) { return JS_NewStringLen(ctx, s.data(), s.size()); }
+
+bool is_fragment(const Node* n) { return n->type == NodeType::Element && n->tag == kFragmentTag; }
+
+bool is_style_node(const Node* n) {
+    return n->type == NodeType::Element && (n->tag == "style" || n->tag == "link");
+}
+
+bool has_style_node(const Node* n) {
+    if (is_style_node(n)) return true;
+    for (const auto& child : n->children) {
+        if (has_style_node(child.get())) return true;
+    }
+    return false;
+}
+
+void collect_text(const Node* n, std::string& out) {
+    if (n->type == NodeType::Text) {
+        out += n->text;
+        return;
+    }
+    for (const auto& child : n->children) collect_text(child.get(), out);
+}
+
+std::string escape(const std::string& s, bool attribute) {
+    std::string out;
+    for (char c : s) {
+        if (c == '&') {
+            out += "&amp;";
+        } else if (c == '<' && !attribute) {
+            out += "&lt;";
+        } else if (c == '>' && !attribute) {
+            out += "&gt;";
+        } else if (c == '"' && attribute) {
+            out += "&quot;";
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+void serialize(const Node* n, std::string& out) {
+    if (n->type == NodeType::Text) {
+        const Node* parent = n->parent;
+        bool raw = parent && (parent->tag == "script" || parent->tag == "style");
+        out += raw ? n->text : escape(n->text, false);
+        return;
+    }
+    bool element = n->type == NodeType::Element && !is_fragment(n);
+    if (element) {
+        out += '<';
+        out += n->tag;
+        for (const auto& kv : n->attrs) {
+            out += ' ';
+            out += kv.first;
+            out += "=\"";
+            out += escape(kv.second, true);
+            out += '"';
+        }
+        out += '>';
+        if (is_void_element(n->tag)) return;
+    }
+    for (const auto& child : n->children) serialize(child.get(), out);
+    if (element) out += "</" + n->tag + ">";
+}
+
+std::unique_ptr<Node> clone(const Node* n, bool deep) {
+    auto copy = std::make_unique<Node>();
+    copy->type = n->type;
+    copy->tag = n->tag;
+    copy->text = n->text;
+    copy->attrs = n->attrs;
+    if (deep) {
+        for (const auto& child : n->children) copy->add_child(clone(child.get(), true));
+    }
+    return copy;
+}
+
+std::unique_ptr<Node> parse_fragment(const std::string& html) {
+    std::unique_ptr<Node> parsed = parse_html("<html><head></head><body>" + html + "</body></html>");
+    auto fragment = Node::make_element(kFragmentTag);
+    Node* body = const_cast<Node*>(find_first(parsed.get(), "body"));
+    Node* source = body ? body : parsed.get();
+    for (auto& child : source->children) fragment->add_child(std::move(child));
+    source->children.clear();
+    return fragment;
+}
+
+void mark_started(const Node* n, std::unordered_set<const Node*>& started) {
+    if (n->type == NodeType::Element && n->tag == "script") started.insert(n);
+    for (const auto& child : n->children) mark_started(child.get(), started);
+}
+
+Node* sibling(Node* n, int step, bool elements) {
+    Node* parent = n->parent;
+    if (!parent) return nullptr;
+    const auto& kids = parent->children;
+    for (long i = 0; i < (long)kids.size(); i++) {
+        if (kids[i].get() != n) continue;
+        for (long j = i + step; j >= 0 && j < (long)kids.size(); j += step) {
+            if (!elements || kids[j]->type == NodeType::Element) return kids[j].get();
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+Node* edge_child(Node* n, bool last, bool elements) {
+    const auto& kids = n->children;
+    for (size_t k = 0; k < kids.size(); k++) {
+        Node* child = kids[last ? kids.size() - 1 - k : k].get();
+        if (!elements || child->type == NodeType::Element) return child;
+    }
+    return nullptr;
+}
+
+Node* find_id(Node* n, const std::string& id) {
+    for (const auto& child : n->children) {
+        if (child->type == NodeType::Element && child->attr("id") == id) return child.get();
+        if (Node* found = find_id(child.get(), id)) return found;
+    }
+    return nullptr;
+}
+
+JSValue node_list(JsState& S, Node* n, bool elements) {
+    std::vector<const Node*> list;
+    for (const auto& child : n->children) {
+        if (!elements || child->type == NodeType::Element) list.push_back(child.get());
+    }
+    return S.wrap_list(list);
+}
+
+JSValue query(JSContext* ctx, JsState& S, Node* n, int argc, JSValueConst* argv, bool first) {
+    std::string text = arg(ctx, argc, argv, 0);
+    std::vector<Selector> selectors;
+    if (!parse_selector_list(text, selectors)) {
+        return JS_ThrowSyntaxError(ctx, "'%s' is not a valid selector", text.c_str());
+    }
+    std::vector<const Node*> found;
+    select_elements(n, selectors, first, found);
+    if (!first) return S.wrap_list(found);
+    return found.empty() ? JS_NULL : S.wrap(const_cast<Node*>(found.front()));
+}
+
+JSValue set_text_content(JSContext* ctx, JsState& S, Node* n, int argc, JSValueConst* argv) {
+    std::string value = argc > 0 && !JS_IsNull(argv[0]) ? to_std(ctx, argv[0]) : std::string();
+    if (n->type == NodeType::Text) {
+        n->text = value;
+        S.touch(n, false);
+    } else if (n->type == NodeType::Element) {
+        S.clear_children(n);
+        if (!value.empty()) S.insert(n, Node::make_text(value), nullptr);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue set_text_data(JSContext* ctx, JsState& S, Node* n, int argc, JSValueConst* argv) {
+    if (n->type == NodeType::Text) {
+        n->text = arg(ctx, argc, argv, 0);
+        S.touch(n, false);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue set_inner_html(JSContext* ctx, JsState& S, Node* n, int argc, JSValueConst* argv) {
+    if (n->type != NodeType::Element) return JS_UNDEFINED;
+    std::unique_ptr<Node> fragment = parse_fragment(arg(ctx, argc, argv, 0));
+    mark_started(fragment.get(), S.started_scripts);
+    S.clear_children(n);
+    S.insert(n, std::move(fragment), nullptr);
+    return JS_UNDEFINED;
+}
+
+JSValue get_value(JSContext* ctx, JsState&, Node* n, int, JSValueConst*) {
+    if (n->type != NodeType::Element) return JS_UNDEFINED;
+    return str(ctx, n->tag == "option" ? option_value(n) : control_value(n));
+}
+
+JSValue set_value(JSContext* ctx, JsState& S, Node* n, int argc, JSValueConst* argv) {
+    if (n->type != NodeType::Element) return JS_UNDEFINED;
+    std::string value = arg(ctx, argc, argv, 0);
+    if (n->tag == "select") {
+        for (const Node* option : select_options(n)) {
+            Node* o = const_cast<Node*>(option);
+            if (option_value(o) == value) {
+                o->attrs["selected"] = "";
+            } else {
+                o->attrs.erase("selected");
+            }
+        }
+    } else {
+        n->attrs["value"] = value;
+    }
+    S.touch(n, false);
+    return JS_UNDEFINED;
+}
+
+using NodeFn = JSValue (*)(JSContext*, JsState&, Node*, int, JSValueConst*);
+
+struct NodeAccessor {
+    const char* name;
+    NodeFn get;
+    NodeFn set;
+};
+
+struct NodeMethod {
+    const char* name;
+    int length;
+    NodeFn fn;
+};
+
+#define NODE_FN [](JSContext* ctx, JsState& S, Node* n, int argc, JSValueConst* argv) -> JSValue
+
+const NodeAccessor kAccessors[] = {
+    {"nodeType", NODE_FN {
+         int type = n->type == NodeType::Text ? 3 : n->type == NodeType::Document ? 9 : is_fragment(n) ? 11 : 1;
+         return JS_NewInt32(ctx, type);
+     }, nullptr},
+    {"nodeName", NODE_FN {
+         if (n->type == NodeType::Text) return str(ctx, "#text");
+         if (n->type == NodeType::Document) return str(ctx, "#document");
+         return str(ctx, is_fragment(n) ? n->tag : upper(n->tag));
+     }, nullptr},
+    {"tagName", NODE_FN {
+         return n->type == NodeType::Element && !is_fragment(n) ? str(ctx, upper(n->tag)) : JS_UNDEFINED;
+     }, nullptr},
+    {"localName", NODE_FN {
+         return n->type == NodeType::Element && !is_fragment(n) ? str(ctx, n->tag) : JS_NULL;
+     }, nullptr},
+    {"parentNode", NODE_FN { return S.wrap(n->parent); }, nullptr},
+    {"parentElement", NODE_FN {
+         Node* parent = n->parent;
+         return S.wrap(parent && parent->type == NodeType::Element ? parent : nullptr);
+     }, nullptr},
+    {"childNodes", NODE_FN { return node_list(S, n, false); }, nullptr},
+    {"children", NODE_FN { return node_list(S, n, true); }, nullptr},
+    {"childElementCount", NODE_FN {
+         int count = 0;
+         for (const auto& child : n->children) count += child->type == NodeType::Element ? 1 : 0;
+         return JS_NewInt32(ctx, count);
+     }, nullptr},
+    {"firstChild", NODE_FN { return S.wrap(edge_child(n, false, false)); }, nullptr},
+    {"lastChild", NODE_FN { return S.wrap(edge_child(n, true, false)); }, nullptr},
+    {"firstElementChild", NODE_FN { return S.wrap(edge_child(n, false, true)); }, nullptr},
+    {"lastElementChild", NODE_FN { return S.wrap(edge_child(n, true, true)); }, nullptr},
+    {"nextSibling", NODE_FN { return S.wrap(sibling(n, 1, false)); }, nullptr},
+    {"previousSibling", NODE_FN { return S.wrap(sibling(n, -1, false)); }, nullptr},
+    {"nextElementSibling", NODE_FN { return S.wrap(sibling(n, 1, true)); }, nullptr},
+    {"previousElementSibling", NODE_FN { return S.wrap(sibling(n, -1, true)); }, nullptr},
+    {"textContent", NODE_FN {
+         if (n->type == NodeType::Document) return JS_NULL;
+         std::string text;
+         collect_text(n, text);
+         return str(ctx, text);
+     }, set_text_content},
+    {"nodeValue", NODE_FN { return n->type == NodeType::Text ? str(ctx, n->text) : JS_NULL; }, set_text_data},
+    {"data", NODE_FN { return n->type == NodeType::Text ? str(ctx, n->text) : JS_UNDEFINED; }, set_text_data},
+    {"innerHTML", NODE_FN {
+         std::string html;
+         for (const auto& child : n->children) serialize(child.get(), html);
+         return str(ctx, html);
+     }, set_inner_html},
+    {"outerHTML", NODE_FN {
+         std::string html;
+         serialize(n, html);
+         return str(ctx, html);
+     }, nullptr},
+    {"value", get_value, set_value},
+    {"isConnected", NODE_FN { return JS_NewBool(ctx, S.connected(n)); }, nullptr},
+    {"ownerDocument", NODE_FN {
+         return n->type == NodeType::Document ? JS_NULL : S.wrap(S.document);
+     }, nullptr},
+};
+
+const NodeMethod kMethods[] = {
+    {"getAttribute", 1, NODE_FN {
+         auto it = n->attrs.find(lower(arg(ctx, argc, argv, 0)));
+         return it == n->attrs.end() ? JS_NULL : str(ctx, it->second);
+     }},
+    {"setAttribute", 2, NODE_FN {
+         if (n->type != NodeType::Element) return JS_UNDEFINED;
+         std::string name = lower(arg(ctx, argc, argv, 0));
+         std::string value = arg(ctx, argc, argv, 1);
+         auto it = n->attrs.find(name);
+         if (it != n->attrs.end() && it->second == value) return JS_UNDEFINED;
+         n->attrs[name] = value;
+         S.touch(n, false);
+         return JS_UNDEFINED;
+     }},
+    {"removeAttribute", 1, NODE_FN {
+         if (n->attrs.erase(lower(arg(ctx, argc, argv, 0))) > 0) S.touch(n, false);
+         return JS_UNDEFINED;
+     }},
+    {"hasAttribute", 1, NODE_FN {
+         return JS_NewBool(ctx, n->attrs.count(lower(arg(ctx, argc, argv, 0))) > 0);
+     }},
+    {"getAttributeNames", 0, NODE_FN {
+         JSValue names = JS_NewArray(ctx);
+         uint32_t i = 0;
+         for (const auto& kv : n->attrs) JS_SetPropertyUint32(ctx, names, i++, str(ctx, kv.first));
+         return names;
+     }},
+    {"appendChild", 1, NODE_FN {
+         Node* child = argc > 0 ? S.unwrap(argv[0]) : nullptr;
+         if (!child) return JS_ThrowTypeError(ctx, "appendChild: argument is not a Node");
+         if (!S.move_into(n, child, nullptr)) return JS_EXCEPTION;
+         return JS_DupValue(ctx, argv[0]);
+     }},
+    {"insertBefore", 2, NODE_FN {
+         Node* child = argc > 0 ? S.unwrap(argv[0]) : nullptr;
+         Node* before = argc > 1 ? S.unwrap(argv[1]) : nullptr;
+         if (!child) return JS_ThrowTypeError(ctx, "insertBefore: argument is not a Node");
+         if (!S.move_into(n, child, before)) return JS_EXCEPTION;
+         return JS_DupValue(ctx, argv[0]);
+     }},
+    {"removeChild", 1, NODE_FN {
+         Node* child = argc > 0 ? S.unwrap(argv[0]) : nullptr;
+         if (!child || child->parent != n) {
+             return JS_ThrowTypeError(ctx, "removeChild: the node is not a child of this node");
+         }
+         S.adopt(S.take(child));
+         return JS_DupValue(ctx, argv[0]);
+     }},
+    {"replaceChild", 2, NODE_FN {
+         Node* fresh = argc > 0 ? S.unwrap(argv[0]) : nullptr;
+         Node* old = argc > 1 ? S.unwrap(argv[1]) : nullptr;
+         if (!fresh || !old || old->parent != n) {
+             return JS_ThrowTypeError(ctx, "replaceChild: the node is not a child of this node");
+         }
+         if (fresh != old) {
+             if (!S.move_into(n, fresh, old)) return JS_EXCEPTION;
+             S.adopt(S.take(old));
+         }
+         return JS_DupValue(ctx, argv[1]);
+     }},
+    {"remove", 0, NODE_FN {
+         if (n->parent) S.adopt(S.take(n));
+         return JS_UNDEFINED;
+     }},
+    {"cloneNode", 1, NODE_FN {
+         bool deep = argc > 0 && JS_ToBool(ctx, argv[0]) > 0;
+         return S.wrap(S.adopt(clone(n, deep)));
+     }},
+    {"contains", 1, NODE_FN {
+         for (Node* other = argc > 0 ? S.unwrap(argv[0]) : nullptr; other; other = other->parent) {
+             if (other == n) return JS_NewBool(ctx, true);
+         }
+         return JS_NewBool(ctx, false);
+     }},
+    {"querySelector", 1, NODE_FN { return query(ctx, S, n, argc, argv, true); }},
+    {"querySelectorAll", 1, NODE_FN { return query(ctx, S, n, argc, argv, false); }},
+    {"matches", 1, NODE_FN {
+         std::string text = arg(ctx, argc, argv, 0);
+         std::vector<Selector> selectors;
+         if (!parse_selector_list(text, selectors)) {
+             return JS_ThrowSyntaxError(ctx, "'%s' is not a valid selector", text.c_str());
+         }
+         return JS_NewBool(ctx, element_matches(n, selectors));
+     }},
+    {"getElementById", 1, NODE_FN { return S.wrap(find_id(n, arg(ctx, argc, argv, 0))); }},
+    {"createElement", 1, NODE_FN {
+         return S.wrap(S.adopt(Node::make_element(lower(arg(ctx, argc, argv, 0)))));
+     }},
+    {"createTextNode", 1, NODE_FN { return S.wrap(S.adopt(Node::make_text(arg(ctx, argc, argv, 0)))); }},
+    {"createComment", 1, NODE_FN { return S.wrap(S.adopt(Node::make_text(""))); }},
+    {"createDocumentFragment", 0, NODE_FN { return S.wrap(S.adopt(Node::make_element(kFragmentTag))); }},
+};
+
+#undef NODE_FN
+
+JSValue call_method(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+    JsState* S = state_of(ctx);
+    Node* n = S->unwrap(this_val);
+    if (!n) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return kMethods[magic].fn(ctx, *S, n, argc, argv);
+}
+
+JSValue call_getter(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+    JsState* S = state_of(ctx);
+    Node* n = S->unwrap(this_val);
+    if (!n) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return kAccessors[magic].get(ctx, *S, n, argc, argv);
+}
+
+JSValue call_setter(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+    JsState* S = state_of(ctx);
+    Node* n = S->unwrap(this_val);
+    if (!n) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return kAccessors[magic].set(ctx, *S, n, argc, argv);
+}
+
+JSValue api_resolve(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    std::string href = trim(arg(ctx, argc, argv, 0));
+    Url result;
+    std::string err;
+    bool ok = false;
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        Url base;
+        ok = parse_url(arg(ctx, argc, argv, 1), base, err) && resolve_url(base, href, result, err);
+    } else {
+        ok = href.find("://") != std::string::npos && parse_url(href, result, err);
+    }
+    if (!ok) return JS_ThrowTypeError(ctx, "Invalid URL: %s", href.c_str());
+    return str(ctx, result.to_string());
+}
+
+JSValue api_http(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JsState* S = state_of(ctx);
+    std::string method = upper(arg(ctx, argc, argv, 0));
+    std::string href = arg(ctx, argc, argv, 1);
+    Url target;
+    std::string err;
+    if (!resolve_url(S->url, href, target, err)) {
+        return JS_ThrowTypeError(ctx, "bad url '%s': %s", href.c_str(), err.c_str());
+    }
+
+    HttpResponse response;
+    Url final_url;
+    bool ok = false;
+    if (method == "GET") {
+        ok = http_get(target, response, final_url, err);
+    } else if (method == "POST") {
+        ok = http_post(target, arg(ctx, argc, argv, 2), arg(ctx, argc, argv, 3), S->url, response, final_url, err);
+    } else {
+        return JS_ThrowTypeError(ctx, "HTTP method %s is not supported", method.c_str());
+    }
+    S->arm_deadline();
+    if (!ok) return JS_ThrowTypeError(ctx, "%s", err.c_str());
+
+    JSValue result = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, response.status));
+    JS_SetPropertyStr(ctx, result, "url", str(ctx, final_url.to_string()));
+    JS_SetPropertyStr(ctx, result, "body", str(ctx, response.body));
+    JSValue headers = JS_NewObject(ctx);
+    for (const auto& kv : response.headers) {
+        JS_SetPropertyStr(ctx, headers, kv.first.c_str(), str(ctx, kv.second));
+    }
+    JS_SetPropertyStr(ctx, result, "headers", headers);
+    return result;
+}
+
+#define API_FN [](JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) -> JSValue
+
+struct ApiFunction {
+    const char* name;
+    int length;
+    JSCFunction* fn;
+};
+
+const ApiFunction kApi[] = {
+    {"log", 2, API_FN {
+         std::printf("[js %s] %s\n", arg(ctx, argc, argv, 0).c_str(), arg(ctx, argc, argv, 1).c_str());
+         return JS_UNDEFINED;
+     }},
+    {"url", 0, API_FN { return str(ctx, state_of(ctx)->url.to_string()); }},
+    {"navigate", 1, API_FN {
+         JsState* S = state_of(ctx);
+         std::string href = trim(arg(ctx, argc, argv, 0));
+         if (lower(href.substr(0, 11)) == "javascript:") return JS_UNDEFINED;
+         Url target;
+         std::string err;
+         if (!resolve_url(S->url, href, target, err)) {
+             return JS_ThrowTypeError(ctx, "cannot navigate to '%s': %s", href.c_str(), err.c_str());
+         }
+         S->navigation = target;
+         S->has_navigation = true;
+         return JS_UNDEFINED;
+     }},
+    {"resolve", 2, api_resolve},
+    {"http", 4, api_http},
+    {"viewport", 0, API_FN {
+         JsState* S = state_of(ctx);
+         JSValue size = JS_NewArray(ctx);
+         JS_SetPropertyUint32(ctx, size, 0, JS_NewInt32(ctx, S->viewport_width));
+         JS_SetPropertyUint32(ctx, size, 1, JS_NewInt32(ctx, S->viewport_height));
+         return size;
+     }},
+    {"media", 1, API_FN {
+         JsState* S = state_of(ctx);
+         return JS_NewBool(ctx, media_matches(arg(ctx, argc, argv, 0), S->viewport_width, S->viewport_height));
+     }},
+    {"fragment", 1, API_FN {
+         JsState* S = state_of(ctx);
+         return S->wrap(S->adopt(parse_fragment(arg(ctx, argc, argv, 0))));
+     }},
+};
+
+#undef API_FN
+
+int interrupt_handler(JSRuntime*, void* opaque) {
+    return std::chrono::steady_clock::now() > static_cast<JsState*>(opaque)->deadline ? 1 : 0;
+}
+
+}  // namespace
+
+JsState::~JsState() {
+    if (ctx) {
+        for (auto& kv : wrappers) JS_FreeValue(ctx, kv.second);
+        wrappers.clear();
+        JS_FreeContext(ctx);
+    }
+    if (rt) JS_FreeRuntime(rt);
+}
+
+bool JsState::init(Node* doc, const Url& page_url, int width, int height) {
+    document = doc;
+    url = page_url;
+    viewport_width = width;
+    viewport_height = height;
+
+    rt = JS_NewRuntime();
+    if (!rt) return false;
+    JS_SetMemoryLimit(rt, kMemoryLimit);
+    JS_SetMaxStackSize(rt, kStackLimit);
+    JS_SetInterruptHandler(rt, interrupt_handler, this);
+    JS_NewClassID(rt, &g_node_class);
+    JSClassDef node_class{};
+    node_class.class_name = "Node";
+    if (JS_NewClass(rt, g_node_class, &node_class) < 0) return false;
+
+    ctx = JS_NewContext(rt);
+    if (!ctx) return false;
+    JS_SetContextOpaque(ctx, this);
+
+    JSValue proto = JS_NewObject(ctx);
+    for (int i = 0; i < (int)std::size(kMethods); i++) {
+        const NodeMethod& m = kMethods[i];
+        JS_SetPropertyStr(ctx, proto, m.name,
+                          JS_NewCFunctionMagic(ctx, call_method, m.name, m.length, JS_CFUNC_generic_magic, i));
+    }
+    for (int i = 0; i < (int)std::size(kAccessors); i++) {
+        const NodeAccessor& a = kAccessors[i];
+        JSValue getter = JS_NewCFunctionMagic(ctx, call_getter, a.name, 0, JS_CFUNC_generic_magic, i);
+        JSValue setter = a.set ? JS_NewCFunctionMagic(ctx, call_setter, a.name, 1, JS_CFUNC_generic_magic, i)
+                               : JS_UNDEFINED;
+        JSAtom atom = JS_NewAtom(ctx, a.name);
+        JS_DefinePropertyGetSet(ctx, proto, atom, getter, setter, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "__vasco_node_proto", JS_DupValue(ctx, proto));
+    JS_SetClassProto(ctx, g_node_class, proto);
+
+    JSValue api = JS_NewObject(ctx);
+    for (const ApiFunction& f : kApi) JS_SetPropertyStr(ctx, api, f.name, JS_NewCFunction(ctx, f.fn, f.name, f.length));
+    JS_SetPropertyStr(ctx, global, "__vasco", api);
+
+    JSValue doc_object = wrap(document);
+    JS_SetPropertyStr(ctx, doc_object, "currentScript", JS_NULL);
+    JS_SetPropertyStr(ctx, global, "document", doc_object);
+    JS_FreeValue(ctx, global);
+
+    return evaluate(kVascoPrelude, "vasco-prelude.js");
+}
+
+JSValue JsState::wrap(Node* node) {
+    if (!node) return JS_NULL;
+    auto it = wrappers.find(node);
+    if (it != wrappers.end()) return JS_DupValue(ctx, it->second);
+    JSValue object = JS_NewObjectClass(ctx, g_node_class);
+    if (JS_IsException(object)) return object;
+    JS_SetOpaque(object, node);
+    wrappers.emplace(node, JS_DupValue(ctx, object));
+    return object;
+}
+
+JSValue JsState::wrap_list(const std::vector<const Node*>& nodes) {
+    JSValue array = JS_NewArray(ctx);
+    for (size_t i = 0; i < nodes.size(); i++) {
+        JS_SetPropertyUint32(ctx, array, (uint32_t)i, wrap(const_cast<Node*>(nodes[i])));
+    }
+    return array;
+}
+
+Node* JsState::unwrap(JSValueConst value) const {
+    return static_cast<Node*>(JS_GetOpaque(value, g_node_class));
+}
+
+bool JsState::connected(const Node* node) const {
+    for (const Node* n = node; n; n = n->parent) {
+        if (n == document) return true;
+    }
+    return false;
+}
+
+void JsState::touch(const Node* node, bool subtree) {
+    if (!connected(node)) return;
+    dirty = true;
+    for (const Node* n = node; n; n = n->parent) {
+        if (is_style_node(n)) {
+            sheets_dirty = true;
+            return;
+        }
+    }
+    if (subtree && has_style_node(node)) sheets_dirty = true;
+}
+
+Node* JsState::adopt(std::unique_ptr<Node> node) {
+    if (!node) return nullptr;
+    Node* raw = node.get();
+    raw->parent = nullptr;
+    detached.push_back(std::move(node));
+    return raw;
+}
+
+std::unique_ptr<Node> JsState::take(Node* node) {
+    if (Node* parent = node->parent) {
+        touch(node, true);
+        auto& kids = parent->children;
+        for (auto it = kids.begin(); it != kids.end(); ++it) {
+            if (it->get() != node) continue;
+            std::unique_ptr<Node> owned = std::move(*it);
+            kids.erase(it);
+            owned->parent = nullptr;
+            return owned;
+        }
+        return nullptr;
+    }
+    for (auto it = detached.begin(); it != detached.end(); ++it) {
+        if (it->get() != node) continue;
+        std::unique_ptr<Node> owned = std::move(*it);
+        detached.erase(it);
+        return owned;
+    }
+    return nullptr;
+}
+
+void JsState::insert(Node* parent, std::unique_ptr<Node> child, Node* before) {
+    if (is_fragment(child.get())) {
+        std::vector<std::unique_ptr<Node>> kids = std::move(child->children);
+        child->children.clear();
+        adopt(std::move(child));
+        for (auto& kid : kids) insert(parent, std::move(kid), before);
+        return;
+    }
+    Node* raw = child.get();
+    auto& kids = parent->children;
+    auto pos = std::find_if(kids.begin(), kids.end(),
+                            [&](const std::unique_ptr<Node>& k) { return before && k.get() == before; });
+    child->parent = parent;
+    kids.insert(pos, std::move(child));
+    touch(raw, true);
+    if (connected(raw)) queue_scripts(raw);
+}
+
+bool JsState::move_into(Node* parent, Node* child, Node* before) {
+    if (parent->type == NodeType::Text || child->type == NodeType::Document) {
+        JS_ThrowTypeError(ctx, "HierarchyRequestError: this node cannot be inserted here");
+        return false;
+    }
+    for (const Node* p = parent; p; p = p->parent) {
+        if (p == child) {
+            JS_ThrowTypeError(ctx, "HierarchyRequestError: a node cannot be inserted into itself");
+            return false;
+        }
+    }
+    if (before && before->parent != parent) {
+        JS_ThrowTypeError(ctx, "NotFoundError: the reference node is not a child of this node");
+        return false;
+    }
+    if (before == child) return true;
+    std::unique_ptr<Node> owned = take(child);
+    if (!owned) {
+        JS_ThrowTypeError(ctx, "this node cannot be moved");
+        return false;
+    }
+    insert(parent, std::move(owned), before);
+    return true;
+}
+
+void JsState::clear_children(Node* node) {
+    if (node->children.empty()) return;
+    touch(node, true);
+    for (auto& child : node->children) {
+        child->parent = nullptr;
+        detached.push_back(std::move(child));
+    }
+    node->children.clear();
+}
+
+void JsState::queue_scripts(Node* node) {
+    if (node->type == NodeType::Element) {
+        if (node->tag == "template" || node->tag == "noscript") return;
+        if (node->tag == "script") {
+            if (started_scripts.insert(node).second) pending_scripts.push_back(node);
+            return;
+        }
+    }
+    for (const auto& child : node->children) queue_scripts(child.get());
+}
+
+void JsState::run_pending_scripts() {
+    if (running_scripts) return;
+    running_scripts = true;
+    while (!pending_scripts.empty()) {
+        Node* script = pending_scripts.front();
+        pending_scripts.pop_front();
+        run_script(script);
+    }
+    running_scripts = false;
+}
+
+void JsState::run_script(Node* script) {
+    if (!connected(script)) return;
+    std::string type = lower(trim(script->attr("type")));
+    if (type == "module") {
+        std::printf("js: module scripts are not supported, skipped one\n");
+        return;
+    }
+    static const char* const kClassicTypes[] = {"", "text/javascript", "application/javascript",
+                                                "application/ecmascript", "text/ecmascript",
+                                                "application/x-javascript", "text/jscript"};
+    if (std::find(std::begin(kClassicTypes), std::end(kClassicTypes), type) == std::end(kClassicTypes)) return;
+
+    std::string src = trim(script->attr("src"));
+    std::string code;
+    std::string name;
+    if (!src.empty()) {
+        Url target;
+        std::string err;
+        if (!resolve_url(url, src, target, err)) {
+            std::printf("js: bad script url %s: %s\n", src.c_str(), err.c_str());
+            return;
+        }
+        if (script_budget <= 0) {
+            std::printf("js: script limit reached, skipped %s\n", target.to_string().c_str());
+            return;
+        }
+        script_budget--;
+        HttpResponse response;
+        Url final_url;
+        if (!http_get(target, response, final_url, err) || response.status >= 400) {
+            std::string reason = err.empty() ? "HTTP " + std::to_string(response.status) : err;
+            std::printf("js: %s failed: %s\n", target.to_string().c_str(), reason.c_str());
+            fire(script, "error", false, false);
+            return;
+        }
+        code = std::move(response.body);
+        name = final_url.to_string();
+        std::printf("js: %s (%zu bytes)\n", name.c_str(), code.size());
+    } else {
+        collect_text(script, code);
+        name = url.to_string() + " (inline script)";
+    }
+
+    set_current_script(script);
+    evaluate(code, name);
+    set_current_script(nullptr);
+    if (!src.empty()) fire(script, "load", false, false);
+}
+
+void JsState::set_current_script(Node* script) {
+    JSValue doc_object = wrap(document);
+    JS_SetPropertyStr(ctx, doc_object, "currentScript", wrap(script));
+    JS_FreeValue(ctx, doc_object);
+}
+
+void JsState::arm_deadline() { deadline = std::chrono::steady_clock::now() + kTimeLimit; }
+
+bool JsState::evaluate(const std::string& code, const std::string& name) {
+    arm_deadline();
+    JSValue result = JS_Eval(ctx, code.c_str(), code.size(), name.c_str(), JS_EVAL_TYPE_GLOBAL);
+    bool ok = !JS_IsException(result);
+    if (!ok) report_exception();
+    JS_FreeValue(ctx, result);
+    finish_entry();
+    return ok;
+}
+
+JSValue JsState::call_global(const char* name, int argc, JSValue* argv) {
+    arm_deadline();
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn = JS_GetPropertyStr(ctx, global, name);
+    JSValue result = JS_UNDEFINED;
+    if (JS_IsFunction(ctx, fn)) {
+        result = JS_Call(ctx, fn, global, argc, argv);
+        if (JS_IsException(result)) {
+            report_exception();
+            result = JS_UNDEFINED;
+        }
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    return result;
+}
+
+bool JsState::fire(Node* target, const std::string& type, bool bubbles, bool cancelable) {
+    JSValue args[4] = {wrap(target), str(ctx, type), JS_NewBool(ctx, bubbles), JS_NewBool(ctx, cancelable)};
+    JSValue result = call_global("__vasco_fire", 4, args);
+    bool prevented = JS_ToBool(ctx, result) > 0;
+    JS_FreeValue(ctx, result);
+    for (JSValue& value : args) JS_FreeValue(ctx, value);
+    finish_entry();
+    return prevented;
+}
+
+void JsState::finish_entry() {
+    arm_deadline();
+    for (int i = 0; i < kMaxJobs; i++) {
+        JSContext* job_ctx = nullptr;
+        int status = JS_ExecutePendingJob(rt, &job_ctx);
+        if (status == 0) break;
+        if (status < 0) report_exception();
+    }
+    run_pending_scripts();
+}
+
+void JsState::report_exception() {
+    JSValue error = JS_GetException(ctx);
+    std::string message = to_std(ctx, error);
+    if (JS_IsObject(error)) {
+        JSValue stack = JS_GetPropertyStr(ctx, error, "stack");
+        if (JS_IsException(stack)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        } else if (JS_IsString(stack)) {
+            message += "\n" + to_std(ctx, stack);
+        }
+        JS_FreeValue(ctx, stack);
+    }
+    JS_FreeValue(ctx, error);
+    std::printf("js error: %s\n", message.c_str());
+}
+
+JsEngine::JsEngine() = default;
+
+JsEngine::~JsEngine() = default;
+
+void JsEngine::reset() { state_.reset(); }
+
+void JsEngine::start(Node* document, const Url& url, int viewport_width, int viewport_height) {
+    state_.reset();
+    if (!document) return;
+    auto state = std::make_unique<JsState>();
+    if (!state->init(document, url, viewport_width, viewport_height)) {
+        std::printf("js: the JavaScript engine could not start\n");
+        return;
+    }
+    state_ = std::move(state);
+    JsState& S = *state_;
+    S.queue_scripts(document);
+    S.run_pending_scripts();
+    for (const char* phase : {"interactive", "complete"}) {
+        JSValue value = str(S.ctx, phase);
+        JSValue result = S.call_global("__vasco_ready", 1, &value);
+        JS_FreeValue(S.ctx, result);
+        JS_FreeValue(S.ctx, value);
+        S.finish_entry();
+    }
+}
+
+void JsEngine::set_viewport(int width, int height) {
+    if (!state_) return;
+    state_->viewport_width = width;
+    state_->viewport_height = height;
+}
+
+bool JsEngine::fire(const Node* target, const std::string& type, bool bubbles, bool cancelable) {
+    if (!state_ || !target) return false;
+    return state_->fire(const_cast<Node*>(target), type, bubbles, cancelable);
+}
+
+void JsEngine::run_code(const std::string& code, const std::string& name) {
+    if (state_) state_->evaluate(code, name);
+}
+
+void JsEngine::run_timers() {
+    if (!state_) return;
+    JSValue result = state_->call_global("__vasco_run_timers", 0, nullptr);
+    JS_FreeValue(state_->ctx, result);
+    state_->finish_entry();
+}
+
+int JsEngine::next_timer_delay() {
+    if (!state_) return -1;
+    JSValue result = state_->call_global("__vasco_next_timer", 0, nullptr);
+    int32_t delay = -1;
+    if (JS_IsNumber(result)) JS_ToInt32(state_->ctx, &delay, result);
+    JS_FreeValue(state_->ctx, result);
+    return delay;
+}
+
+bool JsEngine::take_navigation(Url& target) {
+    if (!state_ || !state_->has_navigation) return false;
+    state_->has_navigation = false;
+    target = state_->navigation;
+    return true;
+}
+
+bool JsEngine::take_dirty(bool& stylesheets_changed) {
+    stylesheets_changed = false;
+    if (!state_ || !state_->dirty) return false;
+    stylesheets_changed = state_->sheets_dirty;
+    state_->dirty = false;
+    state_->sheets_dirty = false;
+    return true;
+}

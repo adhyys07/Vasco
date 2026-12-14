@@ -28,6 +28,7 @@ struct TextRun {
     bool has_background = false;
     uint32_t background = 0xFFFFFF;
     std::string href;
+    const Node* node = nullptr;
 };
 
 struct RectCmd {

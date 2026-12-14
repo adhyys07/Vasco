@@ -18,6 +18,7 @@
 #include "net/url.h"
 #include "ui/chrome.h"
 #include "ui/render.h"
+#include "js/js.h"
 
 namespace {
 
@@ -67,6 +68,13 @@ bool contains(const WidgetBox& box, int x, int y) {
     return x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
 }
 
+bool is_connected(const Node* node, const Node* root) {
+    for (const Node* n = node; n; n = n->parent) {
+        if (n == root) return true;
+    }
+    return false;
+}
+
 std::string lower(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
     return s;
@@ -93,7 +101,7 @@ bool has_token(const std::string& list, const std::string& token) {
 
 const Node* find_refresh(const Node* node) {
     if (node->type == NodeType::Element) {
-        if (node->tag == "template") return nullptr;
+        if (node->tag == "template" || node->tag == "noscript") return nullptr;
         if (node->tag == "meta" && lower(node->attr("http-equiv")) == "refresh") return node;
     }
     for (const auto& child : node->children) {
@@ -139,6 +147,7 @@ struct Browser {
     int styled_height = -1;
     bool has_refresh = false;
     Url refresh_url;
+    JsEngine js;
 
     bool fetch_css(const Url& url, std::string& css, int& budget) {
         std::string key = url.to_string();
@@ -185,7 +194,7 @@ struct Browser {
 
     void collect_stylesheets(const Node* node, int& budget) {
         if (node->type == NodeType::Element) {
-            if (node->tag == "template") return;
+            if (node->tag == "template" || node->tag == "noscript") return;
             std::vector<std::string> media;
             std::string media_attr = trim(node->attr("media"));
             if (!media_attr.empty()) media.push_back(media_attr);
@@ -213,7 +222,6 @@ struct Browser {
 
     void load_stylesheets() {
         stylesheets.clear();
-        css_cache.clear();
         int budget = kStylesheetBudget;
         if (document) collect_stylesheets(document.get(), budget);
         size_t rules = 0;
@@ -259,9 +267,15 @@ struct Browser {
                 show(error_page(err, url.to_string()), url, push_history);
             }
 
-            if (!has_refresh || hop + 1 >= kMaxRefreshHops) break;
-            std::printf("meta refresh -> %s\n", refresh_url.to_string().c_str());
-            url = refresh_url;
+            Url next;
+            bool redirect = js.take_navigation(next);
+            if (!redirect && has_refresh) {
+                next = refresh_url;
+                redirect = true;
+            }
+            if (!redirect || hop + 1 >= kMaxRefreshHops) break;
+            std::printf("redirect -> %s\n", next.to_string().c_str());
+            url = next;
             form = nullptr;
             push_history = false;
         }
@@ -276,20 +290,33 @@ struct Browser {
         current = url;
         has_page = true;
 
+        styles.clear();
+        display_list = DisplayList{};
+        js.reset();
         document = parse_html(html);
+
+        int w = 0, h = 0;
+        viewport(w, h);
+        js.start(document.get(), current, w, h);
+        bool sheets_changed = false;
+        js.take_dirty(sheets_changed);
+
+        update_title();
+        chrome.set_url(current.to_string());
+        chrome.set_can_go_back(!history.empty());
+        scroll = 0;
+        styled_width = styled_height = -1;
+        css_cache.clear();
+        load_stylesheets();
+        find_meta_refresh();
+        relayout();
+    }
+
+    void update_title() {
         const Node* title = find_first(document.get(), "title");
         std::string title_text = title ? collapse_whitespace(text_content(title)) : "";
         if (title_text.empty()) title_text = current.to_string();
         renderer.set_title(title_text.empty() ? "minibrowser" : title_text + " - minibrowser");
-
-        chrome.set_url(current.to_string());
-        chrome.set_can_go_back(!history.empty());
-        scroll = 0;
-        styles.clear();
-        styled_width = styled_height = -1;
-        load_stylesheets();
-        find_meta_refresh();
-        relayout();
     }
 
     void navigate(const std::string& typed) {
@@ -308,9 +335,36 @@ struct Browser {
         show(error_page(err, typed), about, true);
     }
 
+    bool after_js(bool needs_layout = false) {
+        Url target;
+        if (js.take_navigation(target)) {
+            load(target, true);
+            return true;
+        }
+        bool sheets_changed = false;
+        if (js.take_dirty(sheets_changed)) {
+            if (sheets_changed) load_stylesheets();
+            if (focused_control && !is_connected(focused_control, document.get())) {
+                focused_control = nullptr;
+                SDL_StopTextInput();
+            }
+            update_title();
+            styled_width = styled_height = -1;
+            needs_layout = true;
+        }
+        if (needs_layout) relayout();
+        return false;
+    }
+
+    void run_timers() {
+        js.run_timers();
+        after_js();
+    }
+
     void relayout() {
         int w = 0, h = 0;
         viewport(w, h);
+        js.set_viewport(w, h);
         if (w != styled_width || h != styled_height) {
             styles = compute_styles(document.get(), stylesheets, w, h);
             styled_width = w;
@@ -390,6 +444,8 @@ struct Browser {
             std::printf("this field is not inside a form\n");
             return;
         }
+        bool prevented = js.fire(form, "submit");
+        if (after_js() || prevented) return;
         const Node* submitter = is_submit_button(control) ? control : default_button(form);
         FormSubmission submission;
         std::string err;
@@ -403,6 +459,8 @@ struct Browser {
     }
 
     void activate(const WidgetBox& box) {
+        bool prevented = js.fire(box.node, "click");
+        if (after_js() || prevented) return;
         if (box.kind == WidgetKind::TextField || box.kind == WidgetKind::TextArea) {
             focus_control(box.node);
             return;
@@ -425,7 +483,11 @@ struct Browser {
                 break;
             default: break;
         }
-        relayout();
+        if (box.kind != WidgetKind::Button) {
+            js.fire(node, "input", true, false);
+            js.fire(node, "change", true, false);
+        }
+        after_js(true);
     }
 
     void control_key(SDL_Keycode key, bool ctrl) {
@@ -458,13 +520,15 @@ struct Browser {
             default:
                 return;
         }
-        relayout();
+        js.fire(node, "input", true, false);
+        after_js(true);
     }
 
     void type_text(const char* text) {
         if (!focused_control) return;
         insert_text(editable(focused_control), text);
-        relayout();
+        js.fire(focused_control, "input", true, false);
+        after_js(true);
     }
 
     void click(int mouse_x, int mouse_y) {
@@ -492,20 +556,35 @@ struct Browser {
         }
         blur_control();
 
+        const Node* target = nullptr;
+        std::string href;
         for (const TextRun& run : display_list.texts) {
-            if (run.href.empty()) continue;
             if (mouse_x >= run.x && mouse_x < run.x + run.w && doc_y >= run.y &&
                 doc_y < run.y + run.h) {
-                Url target;
-                std::string err;
-                if (resolve_url(current, run.href, target, err)) {
-                    std::printf("-> %s\n", target.to_string().c_str());
-                    load(target, true);
-                } else {
-                    std::printf("bad link %s: %s\n", run.href.c_str(), err.c_str());
-                }
-                return;
+                target = run.node;
+                href = run.href;
+                break;
             }
+        }
+        if (!target && href.empty()) return;
+        bool prevented = target && js.fire(target, "click");
+        if (after_js() || prevented || href.empty()) return;
+        follow_link(href);
+    }
+
+    void follow_link(const std::string& href) {
+        if (lower(href.substr(0, 11)) == "javascript:") {
+            js.run_code(href.substr(11), "javascript: link");
+            after_js();
+            return;
+        }
+        Url target;
+        std::string err;
+        if (resolve_url(current, href, target, err)) {
+            std::printf("-> %s\n", target.to_string().c_str());
+            load(target, true);
+        } else {
+            std::printf("bad link %s: %s\n", href.c_str(), err.c_str());
         }
     }
 
@@ -592,6 +671,12 @@ int main(int argc, char* argv[]) {
 
     browser.load(url, false);
     if (!screenshot.empty()) {
+        for (int i = 0; i < 50; i++) {
+            int wait = browser.js.next_timer_delay();
+            if (wait < 0 || wait > 100) break;
+            SDL_Delay((Uint32)wait);
+            browser.run_timers();
+        }
         browser.paint(screenshot.c_str());
         browser.renderer.shutdown();
         return 0;
@@ -600,9 +685,10 @@ int main(int argc, char* argv[]) {
     bool running = true;
     while (running) {
         SDL_Event event;
-        if (!SDL_WaitEvent(&event)) break;
+        int wait = browser.js.next_timer_delay();
+        bool have_event = wait < 0 ? SDL_WaitEvent(&event) == 1 : SDL_WaitEventTimeout(&event, wait) == 1;
 
-        do {
+        while (have_event) {
             switch (event.type) {
                 case SDL_QUIT:
                     running = false;
@@ -686,8 +772,10 @@ int main(int argc, char* argv[]) {
                 default:
                     break;
             }
-        } while (SDL_PollEvent(&event));
+            have_event = SDL_PollEvent(&event) == 1;
+        }
 
+        if (running) browser.run_timers();
         if (running && browser.needs_paint) browser.paint();
     }
 

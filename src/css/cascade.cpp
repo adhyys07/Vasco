@@ -13,11 +13,11 @@ const char* kUserAgentCss = R"CSS(
 html, body, div, p, ul, ol, menu, dir, dl, dt, dd, pre, blockquote, hr,
 h1, h2, h3, h4, h5, h6, address, center, header, footer, main, nav, section, article,
 aside, figure, figcaption, form, fieldset, legend, details, summary, hgroup, search,
-noscript, table, caption, thead, tbody, tfoot, tr, listing, xmp, plaintext, frameset,
+table, caption, thead, tbody, tfoot, tr, listing, xmp, plaintext, frameset,
 frame { display: block; }
 head, title, script, style, meta, link, base, template, datalist, area, map, param,
 source, track, dialog, col, colgroup, embed, object, iframe, noembed, noframes, svg,
-canvas, video, audio, rp, [hidden], input[type="hidden"] { display: none; }
+canvas, video, audio, rp, noscript, [hidden], input[type="hidden"] { display: none; }
 dialog[open] { display: block; }
 li { display: list-item; }
 table { text-align: start; }
@@ -1749,4 +1749,34 @@ StyleMap compute_styles(const Node* document, const std::vector<Stylesheet>& aut
     StyleEngine engine(author_sheets, viewport_width, viewport_height);
     engine.run(document, styles);
     return styles;
+}
+
+bool element_matches(const Node* element, const std::vector<Selector>& selectors) {
+    if (!element || element->type != NodeType::Element) return false;
+    Matcher matcher;
+    for (const Selector& selector : selectors) {
+        if (matcher.matches(selector, element)) return true;
+    }
+    return false;
+}
+
+void select_elements(const Node* root, const std::vector<Selector>& selectors, bool first_only,
+                     std::vector<const Node*>& out) {
+    if (!root) return;
+    Matcher matcher;
+    std::vector<const Node*> stack;
+    for (auto it = root->children.rbegin(); it != root->children.rend(); ++it) stack.push_back(it->get());
+    while (!stack.empty()) {
+        const Node* node = stack.back();
+        stack.pop_back();
+        if (node->type != NodeType::Element) continue;
+        for (const Selector& selector : selectors) {
+            if (matcher.matches(selector, node)) {
+                out.push_back(node);
+                if (first_only) return;
+                break;
+            }
+        }
+        for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) stack.push_back(it->get());
+    }
 }

@@ -7,6 +7,8 @@ const g = globalThis;
 const V = g.__vasco;
 const NodeProto = g.__vasco_node_proto;
 const doc = g.document;
+const isolated = g.__vasco_isolated === true;
+delete g.__vasco_isolated;
 delete g.__vasco;
 delete g.__vasco_node_proto;
 
@@ -376,6 +378,7 @@ const handlerCache = new WeakMap();
 const inlineHandler = (target, type) => {
   const prop = target['on' + type];
   if (typeof prop === 'function') return prop;
+  if (isolated) return null;
   let source = null;
   if (isNode(target) && target.nodeType === 1) source = target;
   else if (target === g && windowEvents.has(type)) source = doc.body;

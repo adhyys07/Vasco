@@ -29,6 +29,12 @@ add_executable(minibrowser
 
   src/js/js.cpp
   src/js/prelude.cpp
+
+  src/ext/json.cpp
+  src/ext/package.cpp
+  src/ext/extensions.cpp
+
+  src/js/extension_prelude.cpp
 )
 
 # All project headers are included src-root-relative, e.g. #include "net/url.h".
@@ -91,3 +97,6 @@ if(MINGW)
 elseif(MSVC)
   target_link_options(minibrowser PRIVATE /STACK:16777216)
 endif()
+
+find_package(ZLIB REQUIRED)
+target_link_libraries(minibrowser PRIVATE ZLIB::ZLIB)

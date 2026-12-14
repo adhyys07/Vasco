@@ -6,6 +6,8 @@
 #include "net/url.h"
 
 struct JsState;
+struct ExtMessage;
+class ExtensionManager;
 
 class JsEngine {
 public:
@@ -13,19 +15,25 @@ public:
     ~JsEngine();
     JsEngine(const JsEngine&) = delete;
     JsEngine& operator=(const JsEngine&) = delete;
-
+        
+    void set_extensions(ExtensionManager* extensions);
     void reset();
-    void start(Node* document, const Url& url, int viewport_width, int viewport_height);
+    // extension/role are set for background pages ("background"); extension pages are detected from the URL.
+    void start(Node* document, const Url& url, int viewport_width, int viewport_height,
+               const std::string& extension = "", const std::string& role = "");
     void set_viewport(int width, int height);
 
     bool fire(const Node* target, const std::string& type, bool bubbles = true, bool cancelable = true);
     void run_code(const std::string& code, const std::string& name);
     void run_timers();
     int next_timer_delay();
+    bool deliver(const ExtMessage& message);
 
     bool take_navigation(Url& target);
     bool take_dirty(bool& stylesheets_changed);
 
 private:
     std::unique_ptr<JsState> state_;
+    ExtensionManager* extensions_ = nullptr;
+
 };

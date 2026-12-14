@@ -18,15 +18,29 @@
 #include "js/prelude.h"
 #include "layout/style.h"
 #include "net/http.h"
+#include "ext/extensions.h"
+
+struct JsState;
+
+struct World {
+    JsState* state = nullptr;
+    JSContext* ctx = nullptr;
+    std::unordered_map<const Node*, JSValue> wrappers;
+    std::string extension;
+    std::string role;
+};
 
 struct JsState {
     JSRuntime* rt = nullptr;
     JSContext* ctx = nullptr;
+    World* world = nullptr;
+    std::vector<std::unique_ptr<World>> worlds;
+    ExtensionManager* extensions = nullptr;
+    std::string phase = "loading";
     Node* document = nullptr;
     Url url;
     int viewport_width = 1024;
     int viewport_height = 768;
-    std::unordered_map<const Node*, JSValue> wrappers;
     std::vector<std::unique_ptr<Node>> detached;
     std::unordered_set<const Node*> started_scripts;
     std::deque<Node*> pending_scripts;
@@ -39,7 +53,11 @@ struct JsState {
     std::chrono::steady_clock::time_point deadline;
 
     ~JsState();
-    bool init(Node* doc, const Url& page_url, int width, int height);
+    bool init(Node* doc, const Url& page_url, int width, int height, const std::string& extension,
+              const std::string& role);
+    World* create_world(const std::string& extension, const std::string& role);
+    World* find_world(const std::string& extension, const std::string& role);
+    void use(World* w);
 
     JSValue wrap(Node* node);
     JSValue wrap_list(const std::vector<const Node*>& nodes);
@@ -57,10 +75,14 @@ struct JsState {
     void run_pending_scripts();
     void run_script(Node* script);
     void set_current_script(Node* script);
+    bool fetch(const Url& target, HttpResponse& response, Url& final_url, std::string& err);
+    void inject(const std::vector<InjectedScript>& scripts, RunAt when);
+    void call_ready(World* w, const char* state);
+    void ready(const char* state);
 
     void arm_deadline();
-    bool evaluate(const std::string& code, const std::string& name);
-    JSValue call_global(const char* name, int argc, JSValue* argv);
+    bool evaluate(World* w, const std::string& code, const std::string& name);
+    JSValue call_global(World* w, const char* name, int argc, JSValue* argv);
     bool fire(Node* target, const std::string& type, bool bubbles, bool cancelable);
     void finish_entry();
     void report_exception();
@@ -76,7 +98,11 @@ const char* const kFragmentTag = "#document-fragment";
 
 JSClassID g_node_class = 0;
 
-JsState* state_of(JSContext* ctx) { return static_cast<JsState*>(JS_GetContextOpaque(ctx)); }
+JsState* state_of(JSContext* ctx) {
+    World* w = static_cast<World*>(JS_GetContextOpaque(ctx));
+    w->state->use(w);
+    return w->state;
+}
 
 std::string lower(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
@@ -531,7 +557,7 @@ JSValue api_http(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     Url final_url;
     bool ok = false;
     if (method == "GET") {
-        ok = http_get(target, response, final_url, err);
+        ok = S->fetch(target, response, final_url, err);
     } else if (method == "POST") {
         ok = http_post(target, arg(ctx, argc, argv, 2), arg(ctx, argc, argv, 3), S->url, response, final_url, err);
     } else {
@@ -596,6 +622,46 @@ const ApiFunction kApi[] = {
          JsState* S = state_of(ctx);
          return S->wrap(S->adopt(parse_fragment(arg(ctx, argc, argv, 0))));
      }},
+        {"ext_send", 4, API_FN {
+         JsState* S = state_of(ctx);
+         if (!S->extensions || S->world->extension.empty()) return JS_ThrowTypeError(ctx, "not an extension context");
+         ExtMessage message;
+         message.extension = S->world->extension;
+         message.source = S->world->role;
+         message.target = arg(ctx, argc, argv, 0);
+         message.kind = arg(ctx, argc, argv, 1);
+         int32_t id = 0;
+         if (argc > 2) JS_ToInt32(ctx, &id, argv[2]);
+         message.id = id;
+         message.json = arg(ctx, argc, argv, 3);
+         message.extra = S->url.to_string();
+         S->extensions->post(std::move(message));
+         return JS_UNDEFINED;
+     }},
+    {"ext_storage", 3, API_FN {
+         JsState* S = state_of(ctx);
+         if (!S->extensions || S->world->extension.empty()) return JS_ThrowTypeError(ctx, "not an extension context");
+         std::string area = arg(ctx, argc, argv, 0);
+         if (area != "local" && area != "sync" && area != "session" && area != "managed") {
+             return JS_ThrowTypeError(ctx, "unknown storage area '%s'", area.c_str());
+         }
+         if (argc < 2 || JS_IsUndefined(argv[1])) return str(ctx, S->extensions->storage_get(S->world->extension, area));
+         if (!S->extensions->storage_set(S->world->extension, area, arg(ctx, argc, argv, 1), arg(ctx, argc, argv, 2))) {
+             return JS_ThrowRangeError(ctx, "storage quota exceeded");
+         }
+         return JS_UNDEFINED;
+     }},
+    {"ext_file", 1, API_FN {
+         JsState* S = state_of(ctx);
+         const Extension* ext = S->extensions && !S->world->extension.empty() ? S->extensions->find(S->world->extension) : nullptr;
+         std::string data;
+         if (!ext || !ext->read(arg(ctx, argc, argv, 0), data)) return JS_NULL;
+         return str(ctx, data);
+     }},
+    {"ext_tab", 0, API_FN {
+         JsState* S = state_of(ctx);
+         return str(ctx, S->extensions ? S->extensions->tab_json() : std::string("{}"));
+     }},
 };
 
 #undef API_FN
@@ -607,15 +673,29 @@ int interrupt_handler(JSRuntime*, void* opaque) {
 }  // namespace
 
 JsState::~JsState() {
-    if (ctx) {
-        for (auto& kv : wrappers) JS_FreeValue(ctx, kv.second);
-        wrappers.clear();
-        JS_FreeContext(ctx);
+    for (auto& w : worlds) {
+        for (auto& kv : w->wrappers) JS_FreeValue(w->ctx, kv.second);
+        w->wrappers.clear();
     }
+    for (auto& w : worlds) JS_FreeContext(w->ctx);
+    worlds.clear();
     if (rt) JS_FreeRuntime(rt);
 }
 
-bool JsState::init(Node* doc, const Url& page_url, int width, int height) {
+void JsState::use(World* w) {
+    world = w;
+    ctx = w->ctx;
+}
+
+World* JsState::find_world(const std::string& extension, const std::string& role) {
+    for (auto& w : worlds) {
+        if (w->extension == extension && w->role == role) return w.get();
+    }
+    return nullptr;
+}
+
+bool JsState::init(Node* doc, const Url& page_url, int width, int height, const std::string& extension,
+                   const std::string& role) {
     document = doc;
     url = page_url;
     viewport_width = width;
@@ -630,10 +710,26 @@ bool JsState::init(Node* doc, const Url& page_url, int width, int height) {
     JSClassDef node_class{};
     node_class.class_name = "Node";
     if (JS_NewClass(rt, g_node_class, &node_class) < 0) return false;
+    return create_world(extension, role) != nullptr;
+}
 
-    ctx = JS_NewContext(rt);
-    if (!ctx) return false;
-    JS_SetContextOpaque(ctx, this);
+World* JsState::create_world(const std::string& extension, const std::string& role) {
+    std::string info;
+    if (!extension.empty()) {
+        if (!extensions || !extensions->find(extension)) return nullptr;
+        info = "{\"role\":" + json_quote(role) + ",\"info\":" + extensions->info_json(extension) + "}";
+    }
+    JSContext* context = JS_NewContext(rt);
+    if (!context) return nullptr;
+    auto owned = std::make_unique<World>();
+    World* w = owned.get();
+    w->state = this;
+    w->ctx = context;
+    w->extension = extension;
+    w->role = role;
+    worlds.push_back(std::move(owned));
+    JS_SetContextOpaque(context, w);
+    use(w);
 
     JSValue proto = JS_NewObject(ctx);
     for (int i = 0; i < (int)std::size(kMethods); i++) {
@@ -657,18 +753,33 @@ bool JsState::init(Node* doc, const Url& page_url, int width, int height) {
 
     JSValue api = JS_NewObject(ctx);
     for (const ApiFunction& f : kApi) JS_SetPropertyStr(ctx, api, f.name, JS_NewCFunction(ctx, f.fn, f.name, f.length));
+    if (!extension.empty()) {
+        JS_SetPropertyStr(ctx, global, "__vasco_ext", JS_DupValue(ctx, api));
+        JS_SetPropertyStr(ctx, global, "__vasco_ext_info", str(ctx, info));
+    }
     JS_SetPropertyStr(ctx, global, "__vasco", api);
+    JS_SetPropertyStr(ctx, global, "__vasco_isolated", JS_NewBool(ctx, role == "content"));
 
     JSValue doc_object = wrap(document);
     JS_SetPropertyStr(ctx, doc_object, "currentScript", JS_NULL);
     JS_SetPropertyStr(ctx, global, "document", doc_object);
     JS_FreeValue(ctx, global);
 
-    return evaluate(kVascoPrelude, "vasco-prelude.js");
+    if (!evaluate(w, kVascoPrelude, "vasco-prelude.js")) return nullptr;
+    if (!extension.empty() && !evaluate(w, kExtensionPrelude, "vasco-extension.js")) return nullptr;
+    if (phase != "loading") {
+        for (const char* state : {"interactive", "complete"}) {
+            call_ready(w, state);
+            finish_entry();
+            if (phase == state) break;
+        }
+    }
+    return w;
 }
 
 JSValue JsState::wrap(Node* node) {
     if (!node) return JS_NULL;
+    auto& wrappers = world->wrappers;
     auto it = wrappers.find(node);
     if (it != wrappers.end()) return JS_DupValue(ctx, it->second);
     JSValue object = JS_NewObjectClass(ctx, g_node_class);
@@ -843,7 +954,7 @@ void JsState::run_script(Node* script) {
         script_budget--;
         HttpResponse response;
         Url final_url;
-        if (!http_get(target, response, final_url, err) || response.status >= 400) {
+        if (!fetch(target, response, final_url, err) || response.status >= 400) {
             std::string reason = err.empty() ? "HTTP " + std::to_string(response.status) : err;
             std::printf("js: %s failed: %s\n", target.to_string().c_str(), reason.c_str());
             fire(script, "error", false, false);
@@ -858,22 +969,55 @@ void JsState::run_script(Node* script) {
     }
 
     set_current_script(script);
-    evaluate(code, name);
+    evaluate(worlds.front().get(), code, name);
     set_current_script(nullptr);
     if (!src.empty()) fire(script, "load", false, false);
 }
 
 void JsState::set_current_script(Node* script) {
+    use(worlds.front().get());
     JSValue doc_object = wrap(document);
     JS_SetPropertyStr(ctx, doc_object, "currentScript", wrap(script));
     JS_FreeValue(ctx, doc_object);
 }
 
+bool JsState::fetch(const Url& target, HttpResponse& response, Url& final_url, std::string& err) {
+    bool ok = extensions ? extensions->fetch(target, response, final_url, err) : http_get(target, response, final_url, err);
+    arm_deadline();
+    return ok;
+}
+
+void JsState::inject(const std::vector<InjectedScript>& scripts, RunAt when) {
+    for (const InjectedScript& script : scripts) {
+        if (script.run_at != when) continue;
+        World* w = script.main_world ? worlds.front().get() : find_world(script.extension, "content");
+        if (!w) w = create_world(script.extension, "content");
+        if (w) evaluate(w, script.code, script.name);
+    }
+}
+
+void JsState::call_ready(World* w, const char* state) {
+    JSValue value = JS_NewString(w->ctx, state);
+    JSValue result = call_global(w, "__vasco_ready", 1, &value);
+    JS_FreeValue(w->ctx, result);
+    JS_FreeValue(w->ctx, value);
+}
+
+void JsState::ready(const char* state) {
+    phase = state;
+    for (size_t i = 0; i < worlds.size(); i++) {
+        call_ready(worlds[i].get(), state);
+        finish_entry();
+    }
+}
+
 void JsState::arm_deadline() { deadline = std::chrono::steady_clock::now() + kTimeLimit; }
 
-bool JsState::evaluate(const std::string& code, const std::string& name) {
+bool JsState::evaluate(World* w, const std::string& code, const std::string& name) {
+    use(w);
     arm_deadline();
     JSValue result = JS_Eval(ctx, code.c_str(), code.size(), name.c_str(), JS_EVAL_TYPE_GLOBAL);
+    use(w);
     bool ok = !JS_IsException(result);
     if (!ok) report_exception();
     JS_FreeValue(ctx, result);
@@ -881,13 +1025,15 @@ bool JsState::evaluate(const std::string& code, const std::string& name) {
     return ok;
 }
 
-JSValue JsState::call_global(const char* name, int argc, JSValue* argv) {
+JSValue JsState::call_global(World* w, const char* name, int argc, JSValue* argv) {
+    use(w);
     arm_deadline();
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue fn = JS_GetPropertyStr(ctx, global, name);
     JSValue result = JS_UNDEFINED;
     if (JS_IsFunction(ctx, fn)) {
         result = JS_Call(ctx, fn, global, argc, argv);
+        use(w);
         if (JS_IsException(result)) {
             report_exception();
             result = JS_UNDEFINED;
@@ -898,12 +1044,18 @@ JSValue JsState::call_global(const char* name, int argc, JSValue* argv) {
     return result;
 }
 
+// Every world has its own listeners on the shared DOM, so an event is dispatched in each of them.
 bool JsState::fire(Node* target, const std::string& type, bool bubbles, bool cancelable) {
-    JSValue args[4] = {wrap(target), str(ctx, type), JS_NewBool(ctx, bubbles), JS_NewBool(ctx, cancelable)};
-    JSValue result = call_global("__vasco_fire", 4, args);
-    bool prevented = JS_ToBool(ctx, result) > 0;
-    JS_FreeValue(ctx, result);
-    for (JSValue& value : args) JS_FreeValue(ctx, value);
+    bool prevented = false;
+    for (size_t i = 0; i < worlds.size(); i++) {
+        World* w = worlds[i].get();
+        use(w);
+        JSValue args[4] = {wrap(target), str(ctx, type), JS_NewBool(ctx, bubbles), JS_NewBool(ctx, cancelable)};
+        JSValue result = call_global(w, "__vasco_fire", 4, args);
+        if (JS_ToBool(w->ctx, result) > 0) prevented = true;
+        JS_FreeValue(w->ctx, result);
+        for (JSValue& value : args) JS_FreeValue(w->ctx, value);
+    }
     finish_entry();
     return prevented;
 }
@@ -914,7 +1066,10 @@ void JsState::finish_entry() {
         JSContext* job_ctx = nullptr;
         int status = JS_ExecutePendingJob(rt, &job_ctx);
         if (status == 0) break;
-        if (status < 0) report_exception();
+        if (status < 0) {
+            if (job_ctx) use(static_cast<World*>(JS_GetContextOpaque(job_ctx)));
+            report_exception();
+        }
     }
     run_pending_scripts();
 }
@@ -932,34 +1087,49 @@ void JsState::report_exception() {
         JS_FreeValue(ctx, stack);
     }
     JS_FreeValue(ctx, error);
-    std::printf("js error: %s\n", message.c_str());
+    std::string where;
+    if (world && !world->extension.empty()) {
+        const Extension* ext = extensions ? extensions->find(world->extension) : nullptr;
+        where = " [" + (ext ? ext->name : world->extension) + ", " + world->role + "]";
+    }
+    std::printf("js error%s: %s\n", where.c_str(), message.c_str());
 }
 
 JsEngine::JsEngine() = default;
 
 JsEngine::~JsEngine() = default;
 
+void JsEngine::set_extensions(ExtensionManager* extensions) { extensions_ = extensions; }
+
 void JsEngine::reset() { state_.reset(); }
 
-void JsEngine::start(Node* document, const Url& url, int viewport_width, int viewport_height) {
+void JsEngine::start(Node* document, const Url& url, int viewport_width, int viewport_height,
+                     const std::string& extension, const std::string& role) {
     state_.reset();
     if (!document) return;
+    std::string main_extension = extension;
+    std::string main_role = role;
+    if (main_extension.empty() && extensions_ && is_extension_url(url) && extensions_->find(url.host)) {
+        main_extension = url.host;
+        main_role = "page";
+    }
     auto state = std::make_unique<JsState>();
-    if (!state->init(document, url, viewport_width, viewport_height)) {
+    state->extensions = extensions_;
+    if (!state->init(document, url, viewport_width, viewport_height, main_extension, main_role)) {
         std::printf("js: the JavaScript engine could not start\n");
         return;
     }
     state_ = std::move(state);
     JsState& S = *state_;
+    std::vector<InjectedScript> injected;
+    if (extensions_ && main_extension.empty()) injected = extensions_->scripts_for(url);
+    S.inject(injected, RunAt::Start);
     S.queue_scripts(document);
     S.run_pending_scripts();
-    for (const char* phase : {"interactive", "complete"}) {
-        JSValue value = str(S.ctx, phase);
-        JSValue result = S.call_global("__vasco_ready", 1, &value);
-        JS_FreeValue(S.ctx, result);
-        JS_FreeValue(S.ctx, value);
-        S.finish_entry();
-    }
+    S.inject(injected, RunAt::End);
+    S.ready("interactive");
+    S.ready("complete");
+    S.inject(injected, RunAt::Idle);
 }
 
 void JsEngine::set_viewport(int width, int height) {
@@ -974,23 +1144,48 @@ bool JsEngine::fire(const Node* target, const std::string& type, bool bubbles, b
 }
 
 void JsEngine::run_code(const std::string& code, const std::string& name) {
-    if (state_) state_->evaluate(code, name);
+    if (state_) state_->evaluate(state_->worlds.front().get(), code, name);
 }
 
 void JsEngine::run_timers() {
     if (!state_) return;
-    JSValue result = state_->call_global("__vasco_run_timers", 0, nullptr);
-    JS_FreeValue(state_->ctx, result);
-    state_->finish_entry();
+    JsState& S = *state_;
+    for (size_t i = 0; i < S.worlds.size(); i++) {
+        World* w = S.worlds[i].get();
+        JSValue result = S.call_global(w, "__vasco_run_timers", 0, nullptr);
+        JS_FreeValue(w->ctx, result);
+        S.finish_entry();
+    }
 }
 
 int JsEngine::next_timer_delay() {
     if (!state_) return -1;
-    JSValue result = state_->call_global("__vasco_next_timer", 0, nullptr);
-    int32_t delay = -1;
-    if (JS_IsNumber(result)) JS_ToInt32(state_->ctx, &delay, result);
-    JS_FreeValue(state_->ctx, result);
-    return delay;
+    JsState& S = *state_;
+    int best = -1;
+    for (size_t i = 0; i < S.worlds.size(); i++) {
+        World* w = S.worlds[i].get();
+        JSValue result = S.call_global(w, "__vasco_next_timer", 0, nullptr);
+        int32_t delay = -1;
+        if (JS_IsNumber(result)) JS_ToInt32(w->ctx, &delay, result);
+        JS_FreeValue(w->ctx, result);
+        if (delay >= 0 && (best < 0 || delay < best)) best = delay;
+    }
+    return best;
+}
+
+bool JsEngine::deliver(const ExtMessage& message) {
+    if (!state_) return false;
+    JsState& S = *state_;
+    World* w = S.find_world(message.extension, message.target);
+    if (!w && message.target == "content" && message.kind == "exec") w = S.create_world(message.extension, "content");
+    if (!w) return false;
+    JSValue args[5] = {str(w->ctx, message.kind), JS_NewInt32(w->ctx, message.id), str(w->ctx, message.json),
+                       str(w->ctx, message.source), str(w->ctx, message.extra)};
+    JSValue result = S.call_global(w, "__vasco_ext_deliver", 5, args);
+    JS_FreeValue(w->ctx, result);
+    for (JSValue& value : args) JS_FreeValue(w->ctx, value);
+    S.finish_entry();
+    return true;
 }
 
 bool JsEngine::take_navigation(Url& target) {

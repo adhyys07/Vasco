@@ -13,3 +13,5 @@ struct Url {
 bool parse_url(const std::string& raw, Url& out, std::string& err);
  
 bool resolve_url(const Url& base, const std::string& href, Url& out, std::string& err);
+
+bool is_extension_url(const Url& url);

@@ -1,5 +1,6 @@
 #include <SDL.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include "ui/chrome.h"
 #include "ui/render.h"
 #include "js/js.h"
+#include "ext/extensions.h"
 
 namespace {
 
@@ -147,6 +149,12 @@ struct Browser {
     int styled_height = -1;
     bool has_refresh = false;
     Url refresh_url;
+    std::string page_title;
+    ExtensionManager extensions;
+    std::vector<std::string> injected_css;
+    bool has_extension_navigation = false;
+    Url extension_navigation;
+    int navigation_depth = 0;
     JsEngine js;
 
     bool fetch_css(const Url& url, std::string& css, int& budget) {
@@ -162,7 +170,7 @@ struct Browser {
         HttpResponse response;
         Url final_url;
         std::string err;
-        if (!http_get(url, response, final_url, err) || response.status >= 400) {
+        if (!extensions.fetch(url, response, final_url, err) || response.status >= 400) {
             std::printf("css: %s failed: %s\n", key.c_str(),
                         err.empty() ? std::to_string(response.status).c_str() : err.c_str());
             return false;
@@ -223,6 +231,10 @@ struct Browser {
     void load_stylesheets() {
         stylesheets.clear();
         int budget = kStylesheetBudget;
+        for (const ExtensionStylesheet& sheet : extensions.stylesheets_for(current)) {
+            add_sheet(sheet.css, sheet.base, {}, 0, budget);
+        }
+        for (const std::string& css : injected_css) add_sheet(css, current, {}, 0, budget);
         if (document) collect_stylesheets(document.get(), budget);
         size_t rules = 0;
         for (const Stylesheet& sheet : stylesheets) rules += sheet.rules.size();
@@ -259,7 +271,7 @@ struct Browser {
             std::string err;
             bool ok = form ? http_post(url, form->body, "application/x-www-form-urlencoded",
                                        current, response, final_url, err)
-                           : http_get(url, response, final_url, err);
+                           : extensions.fetch(url, response, final_url, err);
             if (ok) {
                 show(response.body, final_url, push_history);
             } else {
@@ -279,6 +291,7 @@ struct Browser {
             form = nullptr;
             push_history = false;
         }
+        after_js();
     }
 
     void show(const std::string& html, const Url& url, bool push_history) {
@@ -302,11 +315,13 @@ struct Browser {
         js.take_dirty(sheets_changed);
 
         update_title();
+        extensions.set_tab(current, page_title);
         chrome.set_url(current.to_string());
         chrome.set_can_go_back(!history.empty());
         scroll = 0;
         styled_width = styled_height = -1;
         css_cache.clear();
+        injected_css.clear();
         load_stylesheets();
         find_meta_refresh();
         relayout();
@@ -314,9 +329,9 @@ struct Browser {
 
     void update_title() {
         const Node* title = find_first(document.get(), "title");
-        std::string title_text = title ? collapse_whitespace(text_content(title)) : "";
-        if (title_text.empty()) title_text = current.to_string();
-        renderer.set_title(title_text.empty() ? "minibrowser" : title_text + " - minibrowser");
+        page_title = title ? collapse_whitespace(text_content(title)) : "";
+        std::string shown = page_title.empty() ? current.to_string() : page_title;
+        renderer.set_title(shown.empty() ? "minibrowser" : shown + " - minibrowser");
     }
 
     void navigate(const std::string& typed) {
@@ -336,9 +351,18 @@ struct Browser {
     }
 
     bool after_js(bool needs_layout = false) {
+        if (pump_extensions()) needs_layout = true;
         Url target;
-        if (js.take_navigation(target)) {
+        bool navigate_now = js.take_navigation(target);
+        if (!navigate_now && has_extension_navigation) {
+            target = extension_navigation;
+            navigate_now = true;
+        }
+        has_extension_navigation = false;
+        if (navigate_now && navigation_depth < 3) {
+            navigation_depth++;
             load(target, true);
+            navigation_depth--;
             return true;
         }
         bool sheets_changed = false;
@@ -358,7 +382,62 @@ struct Browser {
 
     void run_timers() {
         js.run_timers();
+        extensions.run_timers();
         after_js();
+    }
+
+    int next_timer_delay() {
+        int page = js.next_timer_delay();
+        int background = extensions.next_timer_delay();
+        if (page < 0) return background;
+        if (background < 0) return page;
+        return std::min(page, background);
+    }
+
+    void start_extensions() {
+        js.set_extensions(&extensions);
+        int w = 0, h = 0;
+        viewport(w, h);
+        extensions.start_backgrounds(w, h);
+        pump_extensions();
+    }
+
+    // Routes messages between content scripts, extension pages, background pages and the browser.
+    bool pump_extensions() {
+        bool css_changed = false;
+        ExtMessage message;
+        for (int i = 0; i < 1000 && extensions.next_message(message); i++) {
+            if (message.target == "browser") {
+                if (message.kind == "navigate") {
+                    Url target;
+                    std::string err;
+                    if (parse_url(message.json, target, err)) {
+                        extension_navigation = target;
+                        has_extension_navigation = true;
+                    } else {
+                        std::printf("extension navigation to %s failed: %s\n", message.json.c_str(), err.c_str());
+                    }
+                } else if (message.kind == "css") {
+                    injected_css.push_back(message.json);
+                    css_changed = true;
+                } else if (message.kind == "css-remove") {
+                    auto it = std::find(injected_css.begin(), injected_css.end(), message.json);
+                    if (it != injected_css.end()) {
+                        injected_css.erase(it);
+                        css_changed = true;
+                    }
+                }
+                continue;
+            }
+            bool delivered = message.target == "background" ? extensions.deliver_background(message)
+                                                             : js.deliver(message);
+            if (!delivered) extensions.undeliverable(message);
+        }
+        if (css_changed) {
+            load_stylesheets();
+            styled_width = styled_height = -1;
+        }
+        return css_changed;
     }
 
     void relayout() {
@@ -635,6 +714,9 @@ int main(int argc, char* argv[]) {
     std::string url_text = kDefaultUrl;
     bool dump_only = false;
     std::string screenshot;
+    std::vector<std::string> load_extensions;
+    std::vector<std::string> install_extensions;
+    bool use_extensions = true;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -642,6 +724,23 @@ int main(int argc, char* argv[]) {
             dump_only = true;
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshot = argv[++i];
+        } else if (arg.rfind("--load-extension=", 0) == 0) {
+            std::string list = arg.substr(17);
+            size_t start = 0;
+            while (start <= list.size()) {
+                size_t comma = list.find(',', start);
+                if (comma == std::string::npos) comma = list.size();
+                if (comma > start) load_extensions.push_back(list.substr(start, comma - start));
+                start = comma + 1;
+            }
+        } else if (arg == "--load-extension" && i + 1 < argc) {
+            load_extensions.push_back(argv[++i]);
+        } else if (arg.rfind("--install-extension=", 0) == 0) {
+            install_extensions.push_back(arg.substr(20));
+        } else if (arg == "--install-extension" && i + 1 < argc) {
+            install_extensions.push_back(argv[++i]);
+        } else if (arg == "--disable-extensions") {
+            use_extensions = false;
         } else if (!arg.empty() && arg[0] != '-') {
             url_text = arg;
         }
@@ -669,10 +768,31 @@ int main(int argc, char* argv[]) {
     }
     SDL_StopTextInput();
 
+    if (use_extensions) {
+        char* base = SDL_GetBasePath();
+        browser.extensions.set_profile_dir(base ? base : ".");
+        SDL_free(base);
+        for (const std::string& source : install_extensions) {
+            std::string ext_err;
+            if (!browser.extensions.install(source, ext_err)) {
+                std::printf("could not install %s: %s\n", source.c_str(), ext_err.c_str());
+            }
+        }
+        browser.extensions.load_installed();
+        for (const std::string& path : load_extensions) {
+            std::string ext_err;
+            if (!browser.extensions.load(path, ext_err)) {
+                std::printf("could not load extension %s: %s\n", path.c_str(), ext_err.c_str());
+            }
+        }
+        browser.extensions.print_summary();
+    }
+    browser.start_extensions();
+
     browser.load(url, false);
     if (!screenshot.empty()) {
         for (int i = 0; i < 50; i++) {
-            int wait = browser.js.next_timer_delay();
+            int wait = browser.next_timer_delay();
             if (wait < 0 || wait > 100) break;
             SDL_Delay((Uint32)wait);
             browser.run_timers();
@@ -685,7 +805,7 @@ int main(int argc, char* argv[]) {
     bool running = true;
     while (running) {
         SDL_Event event;
-        int wait = browser.js.next_timer_delay();
+        int wait = browser.next_timer_delay();
         bool have_event = wait < 0 ? SDL_WaitEvent(&event) == 1 : SDL_WaitEventTimeout(&event, wait) == 1;
 
         while (have_event) {

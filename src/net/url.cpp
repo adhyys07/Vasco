@@ -19,7 +19,13 @@ std::string trim(const std::string& s) {
 }
 
 int default_port(const std::string& scheme) {
-    return scheme == "https" ? 443 : 80;
+    if (scheme == "https") return 443;
+    if (scheme == "http") return 80;
+    return 0;
+}
+
+bool is_extension_scheme(const std::string& scheme) {
+    return scheme == "chrome-extension" || scheme == "moz-extension";
 }
 
 bool valid_host(const std::string& host) {
@@ -132,7 +138,7 @@ bool parse_url(const std::string& raw, Url& out, std::string& err) {
     } else {
         rest = text;
     }
-    if (url.scheme != "http" && url.scheme != "https") {
+    if (url.scheme != "http" && url.scheme != "https" && !is_extension_scheme(url.scheme)) {
         err = "unsupported scheme: " + url.scheme;
         return false;
     }
@@ -203,3 +209,5 @@ bool resolve_url(const Url& base, const std::string& href, Url& out, std::string
     out = url;
     return true;
 }
+
+bool is_extension_url(const Url& url) { return is_extension_scheme(url.scheme); }

@@ -1091,6 +1091,7 @@ void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& 
         d.atomic = s.atomic;
     } else if (p == "float") {
         d.floating = s.floating;
+        d.float_right = s.float_right;
     } else if (p == "visibility") {
         d.visible = s.visible;
     } else if (p == "color") {
@@ -1246,6 +1247,9 @@ std::vector<Declaration> presentational_hints(const Node* el) {
             static const int sizes[] = {10, 13, 16, 18, 24, 32, 48};
             add("font-size", std::to_string(sizes[n - 1]) + "px");
         }
+    }
+    if (tag == "td" || tag == "th") {
+        add("width", legacy_length(el->attr("width")));
     }
     if (tag == "table") {
         add("width", legacy_length(el->attr("width")));
@@ -2110,6 +2114,7 @@ private:
             s.masked = v != "none";
         } else if (prop == "float") {
             s.floating = v == "left" || v == "right" || v == "inline-start" || v == "inline-end";
+            s.float_right = v == "right" || v == "inline-end";
         } else if (prop == "clip") {
             s.clip_hidden = starts_with(v, "rect(");
         } else if (prop == "clip-path") {
@@ -2171,8 +2176,12 @@ private:
         if (s.indent_hidden) s.visible = false;  // opacity is painted as transparency now
         if (s.masked) s.has_background = false;
 
+        if (parent.flex_container || out_of_flow) {
+            s.floating = false;
+            s.float_right = false;
+        }
         bool block_level = s.display == DisplayKind::Block || s.display == DisplayKind::ListItem;
-        if (s.floating && block_level && !out_of_flow) {
+        if (s.floating && (block_level || (s.display == DisplayKind::Inline && !s.table_cell))) {
             s.display = DisplayKind::Inline;
             s.atomic = true;
         }

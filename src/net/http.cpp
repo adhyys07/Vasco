@@ -19,9 +19,18 @@
 #include <cstdlib>
 #include <string>
 
+#include <algorithm>
+#include <cstdio>
 #include <ctime>
+#include <fstream>
 #include <mutex>
 #include <vector>
+
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -317,10 +326,61 @@ struct Cookie {
     std::string path;
     bool host_only = true;
     bool secure = false;
+    long long expires = 0;  // Unix time; 0 = session cookie, forgotten when Vasco closes
 };
 
+// Persistent cookies live in %APPDATA%\Vasco\cookies.txt (~/.vasco/cookies.txt elsewhere), so a
+// site sees the same browser after a restart instead of a brand-new client every time.
+std::string cookie_file_path() {
+#ifdef _WIN32
+    const char* base = std::getenv("APPDATA");
+    if (!base || !*base) return "";
+    std::string dir = std::string(base) + "\\Vasco";
+    _mkdir(dir.c_str());
+    return dir + "\\cookies.txt";
+#else
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return "";
+    std::string dir = std::string(home) + "/.vasco";
+    mkdir(dir.c_str(), 0700);
+    return dir + "/cookies.txt";
+#endif
+}
+
+// One cookie per line: domain, host-only, path, secure, expires, name, value (tab separated).
+std::vector<Cookie> load_cookies() {
+    std::vector<Cookie> jar;
+    std::string path = cookie_file_path();
+    if (path.empty()) return jar;
+    std::ifstream in(path, std::ios::binary);
+    long long now = (long long)std::time(nullptr);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> f;
+        size_t start = 0;
+        for (;;) {
+            size_t tab = line.find('\t', start);
+            f.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+            if (tab == std::string::npos) break;
+            start = tab + 1;
+        }
+        if (f.size() != 7 || f[0].empty() || f[5].empty()) continue;
+        Cookie c;
+        c.domain = f[0];
+        c.host_only = f[1] == "1";
+        c.path = f[2].empty() ? "/" : f[2];
+        c.secure = f[3] == "1";
+        c.expires = std::strtoll(f[4].c_str(), nullptr, 10);
+        c.name = f[5];
+        c.value = f[6];
+        if (c.expires > now) jar.push_back(std::move(c));
+    }
+    return jar;
+}
+
 std::vector<Cookie>& cookie_jar() {
-    static std::vector<Cookie> jar;
+    static std::vector<Cookie> jar = load_cookies();
     return jar;
 }
 
@@ -342,22 +402,85 @@ bool path_matches(const std::string& path, const std::string& cookie_path) {
            path[cookie_path.size()] == '/';
 }
 
-bool date_in_past(const std::string& date) {
-    for (size_t i = 0; i + 4 <= date.size(); i++) {
-        bool four_digits = true;
-        for (size_t k = i; k < i + 4; k++) {
-            if (!std::isdigit((unsigned char)date[k])) four_digits = false;
+long long days_from_civil(int y, int m, int d) {
+    y -= m <= 2;
+    const long long era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
+
+// Cookie dates in any of the usual shapes ("Wed, 21 Oct 2026 07:28:00 GMT",
+// "Wednesday, 21-Oct-26 07:28:00 GMT", ...) as Unix time; -1 when it cannot be read.
+long long parse_cookie_date(const std::string& text) {
+    static const char* const months[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                                         "jul", "aug", "sep", "oct", "nov", "dec"};
+    int day = -1, month = -1, year = -1, hh = -1, mm = 0, ss = 0;
+    auto take = [&](const std::string& t) {
+        if (t.empty()) return;
+        if (t.find(':') != std::string::npos) {
+            int a = 0, b = 0, c = 0;
+            if (hh < 0 && std::sscanf(t.c_str(), "%d:%d:%d", &a, &b, &c) >= 2) {
+                hh = a;
+                mm = b;
+                ss = c;
+            }
+            return;
         }
-        bool starts_number = i == 0 || !std::isdigit((unsigned char)date[i - 1]);
-        bool ends_number = i + 4 == date.size() || !std::isdigit((unsigned char)date[i + 4]);
-        if (four_digits && starts_number && ends_number) {
-            std::time_t now = std::time(nullptr);
-            std::tm* utc = std::gmtime(&now);
-            int this_year = utc ? utc->tm_year + 1900 : 1970;
-            return std::atoi(date.substr(i, 4).c_str()) < this_year;
+        if (std::isdigit((unsigned char)t[0])) {
+            size_t digits = t.find_first_not_of("0123456789");
+            if (digits == std::string::npos) digits = t.size();
+            int n = std::atoi(t.c_str());
+            if (day < 0 && digits <= 2) {
+                day = n;
+            } else if (year < 0 && digits >= 2 && digits <= 4) {
+                year = n;
+            }
+            return;
+        }
+        if (month < 0 && t.size() >= 3) {
+            std::string m = to_lower(t.substr(0, 3));
+            for (int i = 0; i < 12; i++) {
+                if (m == months[i]) month = i;
+            }
+        }
+    };
+    std::string token;
+    for (char c : text) {
+        if (std::isalnum((unsigned char)c) || c == ':') {
+            token += c;
+        } else {
+            take(token);
+            token.clear();
         }
     }
-    return false;
+    take(token);
+    if (year >= 70 && year <= 99) year += 1900;
+    if (year >= 0 && year <= 69) year += 2000;
+    if (day < 1 || day > 31 || month < 0 || year < 1601 || hh < 0 || hh > 23 || mm > 59 || ss > 59) return -1;
+    return days_from_civil(year, month + 1, day) * 86400 + hh * 3600 + mm * 60 + ss;
+}
+
+// Writes the persistent cookies; called with cookie_mutex() held. Session cookies stay in memory only.
+void save_cookies() {
+    std::string path = cookie_file_path();
+    if (path.empty()) return;
+    long long now = (long long)std::time(nullptr);
+    std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        for (const Cookie& c : cookie_jar()) {
+            if (c.expires <= now) continue;
+            if ((c.name + c.value + c.domain + c.path).find_first_of("\t\r\n") != std::string::npos) continue;
+            out << c.domain << '\t' << (c.host_only ? "1" : "0") << '\t' << c.path << '\t'
+                << (c.secure ? "1" : "0") << '\t' << c.expires << '\t' << c.name << '\t' << c.value << '\n';
+        }
+        if (!out) return;
+    }
+    std::remove(path.c_str());
+    std::rename(tmp.c_str(), path.c_str());
 }
 
 void store_cookie(const Url& url, const std::string& header) {
@@ -378,9 +501,11 @@ void store_cookie(const Url& url, const std::string& header) {
                       ? "/"
                       : request_path.substr(0, last_slash);
 
+    long long now = (long long)std::time(nullptr);
+    const long long kMaxLifetime = 400LL * 86400;  // browsers cap cookie lifetimes at 400 days
     bool has_max_age = false;
-    bool max_age_expired = false;
-    bool expires_passed = false;
+    long long max_age_at = 0;
+    long long expires_at = 0;
     size_t pos = semi;
     while (pos != std::string::npos) {
         size_t next = header.find(';', pos + 1);
@@ -400,33 +525,43 @@ void store_cookie(const Url& url, const std::string& header) {
         } else if (key == "path" && !value.empty() && value[0] == '/') {
             cookie.path = value;
         } else if (key == "max-age") {
-            has_max_age = true;
-            max_age_expired = std::atoi(value.c_str()) <= 0;
+            char* end = nullptr;
+            long long seconds = std::strtoll(value.c_str(), &end, 10);
+            if (end != value.c_str()) {
+                has_max_age = true;
+                max_age_at = seconds <= 0 ? -1 : now + std::min(seconds, kMaxLifetime);
+            }
         } else if (key == "expires") {
-            expires_passed = date_in_past(value);
+            long long at = parse_cookie_date(value);
+            if (at >= 0) expires_at = at <= now ? -1 : std::min(at, now + kMaxLifetime);
         } else if (key == "secure") {
             cookie.secure = true;
         }
     }
 
+    cookie.expires = has_max_age ? max_age_at : expires_at;  // -1: already expired (a delete)
+    bool changed_saved = cookie.expires > 0;
     std::vector<Cookie>& jar = cookie_jar();
     for (size_t i = 0; i < jar.size();) {
         if (jar[i].name == cookie.name && jar[i].domain == cookie.domain &&
             jar[i].path == cookie.path) {
+            if (jar[i].expires > 0) changed_saved = true;
             jar.erase(jar.begin() + i);
         } else {
             i++;
         }
     }
-    bool expired = has_max_age ? max_age_expired : expires_passed;
-    if (!expired) jar.push_back(cookie);
+    if (cookie.expires >= 0) jar.push_back(cookie);
+    if (changed_saved) save_cookies();
 }
 
 std::string cookie_header(const Url& url) {
     std::lock_guard<std::mutex> lock(cookie_mutex());
     std::string path = url.path.substr(0, url.path.find('?'));
     std::string out;
+    long long now = (long long)std::time(nullptr);
     for (const Cookie& cookie : cookie_jar()) {
+        if (cookie.expires > 0 && cookie.expires <= now) continue;
         bool host_ok = cookie.host_only ? url.host == cookie.domain
                                         : domain_matches(url.host, cookie.domain);
         if (!host_ok || !path_matches(path, cookie.path)) continue;
@@ -441,6 +576,21 @@ std::string origin_of(const Url& url) {
     std::string origin = url.scheme + "://" + url.host;
     if (url.port != (url.scheme == "https" ? 443 : 80)) origin += ":" + std::to_string(url.port);
     return origin;
+}
+
+// The usual "Mozilla/5.0 (platform)" prefix every browser sends, then Vasco's own name.
+// Set VASCO_USER_AGENT to send something else.
+const std::string& user_agent() {
+    static const std::string ua = [] {
+        const char* custom = std::getenv("VASCO_USER_AGENT");
+        if (custom && *custom) return std::string(custom);
+#ifdef _WIN32
+        return std::string("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Vasco/0.1");
+#else
+        return std::string("Mozilla/5.0 (X11; Linux x86_64) Vasco/0.1");
+#endif
+    }();
+    return ua;
 }
 
 bool fetch_once(const std::string& method, const Url& url, const std::string& body,
@@ -460,8 +610,9 @@ bool fetch_once(const std::string& method, const Url& url, const std::string& bo
     if (url.port != (secure ? 443 : 80)) host += ":" + std::to_string(url.port);
     std::string request = method + " " + url.path + " HTTP/1.1\r\n"
                           "Host: " + host + "\r\n"
-                          "User-Agent: minibrowser/0.1\r\n"
-                          "Accept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
+                          "User-Agent: " + user_agent() + "\r\n"
+                          "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+                          "Accept-Language: en-US,en;q=0.9\r\n"
                           "Accept-Encoding: identity\r\n";
     std::string cookies = cookie_header(url);
     if (!cookies.empty()) request += "Cookie: " + cookies + "\r\n";

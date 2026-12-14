@@ -85,6 +85,7 @@ struct ComputedStyle {
     bool flex_item = false;
     bool atomic = false;
     bool floating = false;
+    bool float_right = false;
     bool masked = false;
 
     uint32_t color = 0x000000;

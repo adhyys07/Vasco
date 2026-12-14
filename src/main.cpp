@@ -51,6 +51,103 @@ std::string error_page(const std::string& message, const std::string& address) {
            "<p><tt>" + escape_html(address) + "</tt></p></body></html>";
 }
 
+int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string url_decode(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '+') {
+            out += ' ';
+        } else if (s[i] == '%' && i + 2 < s.size() && hex_value(s[i + 1]) >= 0 && hex_value(s[i + 2]) >= 0) {
+            out += (char)(hex_value(s[i + 1]) * 16 + hex_value(s[i + 2]));
+            i += 2;
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+
+std::string url_encode(const std::string& s) {
+    static const char* const digits = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += (char)c;
+        } else if (c == ' ') {
+            out += '+';
+        } else {
+            out += '%';
+            out += digits[c >> 4];
+            out += digits[c & 15];
+        }
+    }
+    return out;
+}
+
+// The decoded value of ?name=... in a path ("" if absent).
+std::string query_param(const std::string& path, const std::string& name) {
+    size_t q = path.find('?');
+    if (q == std::string::npos) return "";
+    std::string query = path.substr(q + 1);
+    size_t start = 0;
+    while (start <= query.size()) {
+        size_t amp = query.find('&', start);
+        if (amp == std::string::npos) amp = query.size();
+        std::string pair = query.substr(start, amp - start);
+        size_t eq = pair.find('=');
+        if (url_decode(pair.substr(0, eq)) == name) {
+            return eq == std::string::npos ? "" : url_decode(pair.substr(eq + 1));
+        }
+        start = amp + 1;
+    }
+    return "";
+}
+
+// Google's "unusual traffic" page: https://www.google.com/sorry/index?continue=...
+bool is_google_block(const Url& url) {
+    const std::string& h = url.host;
+    bool google = h == "google.com" || h.rfind("google.", 0) == 0 || h.find(".google.") != std::string::npos;
+    return google && url.path.rfind("/sorry/", 0) == 0;
+}
+
+// Shown instead of Google's block page, whose reCAPTCHA cannot run here.
+std::string blocked_page(const Url& blocked) {
+    std::string next = query_param(blocked.path, "continue");
+    Url target;
+    std::string err;
+    bool has_target = !next.empty() && parse_url(next, target, err) &&
+                      (target.scheme == "http" || target.scheme == "https");
+    std::string query = has_target ? query_param(target.path, "q") : "";
+
+    std::string html =
+        "<html><head><title>Google wants a CAPTCHA</title></head>"
+        "<body style=\"font-family:arial,sans-serif;max-width:640px;margin:40px auto;padding:0 16px\">"
+        "<h2>Google is asking you to prove you are not a robot</h2>"
+        "<p>Google thinks the traffic from your network looks automated, so it put a reCAPTCHA in front "
+        "of the search. reCAPTCHA only runs inside an iframe of a full browser engine, so it cannot work "
+        "in Vasco.</p><ul>";
+    if (!query.empty()) {
+        html += "<li><p><a href=\"https://html.duckduckgo.com/html/?q=" + escape_html(url_encode(query)) +
+                "\">Search for &quot;" + escape_html(query) +
+                "&quot; on DuckDuckGo</a> (works without JavaScript)</p></li>";
+    }
+    if (has_target) {
+        std::string address = escape_html(target.to_string());
+        html += "<li><p><a href=\"vasco-open:" + address +
+                "\">Open it in your default browser</a> and solve the CAPTCHA there</p></li>";
+        html += "<li><p><a href=\"" + address +
+                "\">Try Google again</a>. The block usually lifts after a few minutes without searches.</p></li>";
+    }
+    html += "</ul></body></html>";
+    return html;
+}
+
 std::string collapse_whitespace(const std::string& text) {
     std::string out;
     bool space = false;
@@ -353,6 +450,8 @@ struct Browser {
     int mouse_y = -1;
     int favicon = -2;
     bool favicon_shown = false;
+    bool https_fallback = false;  // the address had no scheme: https first, http if that fails
+    bool trusted_page = false;    // a page Vasco wrote itself (may use vasco-open: links)
     JsEngine js;
 
     bool fetch_css(const Url& url, std::string& css, int& budget) {
@@ -473,7 +572,19 @@ struct Browser {
             bool ok = form ? http_post(url, form->body, "application/x-www-form-urlencoded",
                                        current, response, final_url, err)
                            : extensions.fetch(url, response, final_url, err);
-            if (ok) {
+            if (!ok && !form && hop == 0 && https_fallback && url.scheme == "https") {
+                Url plain = url;
+                plain.scheme = "http";
+                plain.port = 80;
+                std::printf("https failed (%s), trying %s\n", err.c_str(), plain.to_string().c_str());
+                ok = extensions.fetch(plain, response, final_url, err);
+            }
+            https_fallback = false;
+            if (ok && is_google_block(final_url)) {
+                std::printf("google block page: %s\n", final_url.to_string().c_str());
+                show(blocked_page(final_url), final_url, push_history);
+                trusted_page = true;
+            } else if (ok) {
                 show(response.body, final_url, push_history);
             } else {
                 std::printf("load failed: %s\n", err.c_str());
@@ -498,6 +609,7 @@ struct Browser {
     }
 
     void show(const std::string& html, const Url& url, bool push_history) {
+        trusted_page = false;
         if (focused_control) {
             focused_control = nullptr;
             SDL_StopTextInput();
@@ -547,6 +659,11 @@ struct Browser {
         Url url;
         std::string err;
         if (parse_url(typed, url, err)) {
+            if (typed.find("://") == std::string::npos && url.scheme == "http" && url.port == 80) {
+                url.scheme = "https";
+                url.port = 443;
+                https_fallback = true;
+            }
             load(url, true);
             return;
         }
@@ -1170,6 +1287,15 @@ struct Browser {
     }
 
     void follow_link(const std::string& href) {
+        if (lower(href.substr(0, 11)) == "vasco-open:") {
+            Url outside;
+            std::string err;
+            if (trusted_page && parse_url(href.substr(11), outside, err) &&
+                (outside.scheme == "http" || outside.scheme == "https")) {
+                SDL_OpenURL(outside.to_string().c_str());
+            }
+            return;
+        }
         if (lower(href.substr(0, 11)) == "javascript:") {
             js.run_code(href.substr(11), "javascript: link");
             after_js();

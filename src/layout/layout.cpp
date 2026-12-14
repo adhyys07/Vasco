@@ -132,6 +132,7 @@ struct LineBox {
     WidgetBox box;
     int ascent = 0;
     bool widget = true;
+    bool float_right = false;
     std::vector<RectCmd> rects;
     std::vector<TextRun> texts;
     std::vector<WidgetBox> widgets;
@@ -325,6 +326,7 @@ struct BlockFrame {
     int x = 0, w = 0, top = 0, content_top = 0;
     size_t rect_index = 0;
     size_t rect_mark = 0, text_mark = 0, widget_mark = 0;
+    int outer_max_right = 0;
     BoxMetrics m;
     const ComputedStyle* style = nullptr;
     const Node* node = nullptr;
@@ -361,6 +363,7 @@ private:
     int depth_;
     DisplayList dl_;
     std::vector<TextRun> line_;
+    std::vector<TextRun> pending_markers_;
     std::vector<LineBox> boxes_;
     std::vector<ListState> lists_;
     int left_, right_;
@@ -545,6 +548,9 @@ private:
             needs_relayout_ = true;
         }
 
+        f.outer_max_right = max_right_;
+        max_right_ = 0;
+
         pending_space_ = std::max(pending_space_, std::max(0, m.margin[0]));
         if (f.boxed) {
             y_ += pending_space_;
@@ -570,6 +576,7 @@ private:
 
     void end_block(const BlockFrame& f) {
         flush_line();
+        if (f.style->display == DisplayKind::ListItem && !pending_markers_.empty()) flush_line(true);
         const ComputedStyle& s = *f.style;
         const BoxMetrics& m = f.m;
         int min_h = fixed_content_height(s, m);
@@ -597,6 +604,12 @@ private:
         apply_effects(s, f.x, f.top, f.w, std::max(0, y_ - f.top), dl_.rects, f.rect_mark, dl_.texts,
                       f.text_mark, dl_.widgets, f.widget_mark);
 
+        int inner_right = max_right_;
+        max_right_ = f.outer_max_right;
+        if (inner_right > 0) {
+            max_right_ = std::max(max_right_, inner_right + m.padding[1] + m.border[1] + std::max(0, m.margin[1]));
+        }
+
         left_ = f.saved_left;
         right_ = f.saved_right;
         align_ = f.saved_align;
@@ -616,6 +629,8 @@ private:
         plain.has_bg = false;
         int w = metrics_.measure(marker, plain.font);
         push_run(marker, left_ - w - kMarkerGap, w, plain);
+        pending_markers_.push_back(std::move(line_.back()));
+        line_.pop_back();
     }
 
     std::unique_ptr<LayoutEngine> nested(const Node* node, const ComputedStyle& s, const Inline& in,
@@ -719,6 +734,7 @@ private:
             b.widgets.push_back(w);
         }
         apply_effects(s, ox, mt, box_w, box_h, b.rects, 0, b.texts, 0, b.widgets, 0);
+        b.float_right = s.floating && s.float_right;
 
         b.box.x = cursor_x_ + lead;
         cursor_x_ = b.box.x + b.box.w;
@@ -917,6 +933,7 @@ private:
             return;
         }
 
+        b.float_right = s.floating && s.float_right;
         bool has_content = line_has_content();
         int space = (space_pending_ && has_content) ? metrics_.measure(" ", in.font) : 0;
         if (has_content && cursor_x_ + space + b.box.w > right_) {
@@ -1226,8 +1243,8 @@ private:
     }
 
     void break_line(const Inline& in) {
-        if (!line_.empty() || !boxes_.empty()) {
-            flush_line();
+        if (!line_.empty() || !boxes_.empty() || !pending_markers_.empty()) {
+            flush_line(true);
             return;
         }
         y_ += pending_space_ + metrics_.line_height(in.font);
@@ -1253,21 +1270,59 @@ private:
         line_.push_back(std::move(run));
     }
 
-    void flush_line() {
+    int float_gap_before(int x) const {
+        int gap = 0;
+        for (const LineBox& f : boxes_) {
+            if (f.float_right && f.box.x < x) gap += f.box.w;
+        }
+        return gap;
+    }
+
+    int place_right_floats() {
+        int floats_w = 0;
+        for (const LineBox& b : boxes_) {
+            if (b.float_right) floats_w += b.box.w;
+        }
+        if (floats_w == 0) return 0;
+        for (TextRun& run : line_) run.x -= float_gap_before(run.x);
+        std::vector<int> moves(boxes_.size(), 0);
+        for (size_t i = 0; i < boxes_.size(); i++) {
+            if (!boxes_[i].float_right) moves[i] = float_gap_before(boxes_[i].box.x);
+        }
+        for (size_t i = 0; i < boxes_.size(); i++) boxes_[i].box.x -= moves[i];
+        int edge = right_;
+        for (LineBox& b : boxes_) {
+            if (!b.float_right) continue;
+            edge -= b.box.w;
+            b.box.x = std::max(left_, edge);
+        }
+        needs_relayout_ = true;
+        return floats_w;
+    }
+
+    void flush_line(bool force_markers = false) {
+        if (!pending_markers_.empty() && (force_markers || !line_.empty() || !boxes_.empty())) {
+            for (TextRun& marker : pending_markers_) line_.push_back(std::move(marker));
+            pending_markers_.clear();
+        }
+        int floats_w = place_right_floats();
         int line_right = left_;
         for (const TextRun& run : line_) {
             if (run.x >= left_) line_right = std::max(line_right, run.x + run.w);
         }
-        for (const LineBox& b : boxes_) line_right = std::max(line_right, b.box.x + b.box.w);
+        for (const LineBox& b : boxes_) {
+            if (!b.float_right) line_right = std::max(line_right, b.box.x + b.box.w);
+        }
 
         cursor_x_ = left_;
         space_pending_ = false;
         if (line_.empty() && boxes_.empty()) return;
 
-        max_right_ = std::max(max_right_, line_right);
+        max_right_ = std::max(max_right_, line_right + floats_w);
+        int limit = right_ - floats_w;
         int shift = 0;
-        if (align_ == TextAlign::Center) shift = (right_ - line_right) / 2;
-        if (align_ == TextAlign::Right) shift = right_ - line_right;
+        if (align_ == TextAlign::Center) shift = (limit - line_right) / 2;
+        if (align_ == TextAlign::Right) shift = limit - line_right;
         if (shift < 0) shift = 0;
         if (shift > 0) needs_relayout_ = true;
 
@@ -1289,7 +1344,7 @@ private:
         if (first_baseline_ < 0) first_baseline_ = baseline;
 
         for (TextRun& run : line_) {
-            run.x += shift;
+            if (run.x >= left_) run.x += shift;
             run.y = baseline - metrics_.ascent(run.font);
             run.h = metrics_.line_height(run.font);
             if (run.hidden) continue;
@@ -1301,7 +1356,7 @@ private:
             dl_.texts.push_back(std::move(run));
         }
         for (LineBox& b : boxes_) {
-            b.box.x += shift;
+            if (!b.float_right) b.box.x += shift;
             b.box.y = baseline - b.ascent;
             for (RectCmd r : b.rects) {
                 r.x += b.box.x;

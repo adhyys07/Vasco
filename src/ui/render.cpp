@@ -238,6 +238,24 @@ void Renderer::begin_frame() {
     SDL_RenderClear(impl_->renderer);
 }
 
+void Renderer::fill_rect(const Rect& rect, uint32_t color) {
+    SDL_Rect dest{rect.x, rect.y, rect.w, rect.h};
+    impl_->set_draw_color(color);
+    SDL_RenderFillRect(impl_->renderer, &dest);
+}
+
+bool Renderer::save_screenshot(const std::string& path) {
+    int w = 0, h = 0;
+    if (SDL_GetRendererOutputSize(impl_->renderer, &w, &h) != 0) return false;
+    SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surface) return false;
+    bool ok = SDL_RenderReadPixels(impl_->renderer, nullptr, SDL_PIXELFORMAT_ARGB8888,
+                                   surface->pixels, surface->pitch) == 0 &&
+              SDL_SaveBMP(surface, path.c_str()) == 0;
+    SDL_FreeSurface(surface);
+    return ok;
+}
+
 void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& clip) {
     SDL_Rect clip_rect{clip.x, clip.y, clip.w, clip.h};
     SDL_RenderSetClipRect(impl_->renderer, &clip_rect);
@@ -250,6 +268,7 @@ void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& cl
     }
 
     for (const TextRun& run : list.texts) {
+        if (run.hidden) continue;
         int screen_y = run.y + dy;
         if (screen_y + run.h < clip.y || screen_y > clip.y + clip.h) continue;  
 

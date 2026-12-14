@@ -212,6 +212,9 @@ private:
         if (self_closing || is_void_element(tag)) return;
 
         if (tag == "script" || tag == "style" || tag == "textarea") {
+            read_raw_text(node);
+            return;
+        }
 
         stack_.push_back(node);
 

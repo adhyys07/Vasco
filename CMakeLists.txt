@@ -18,6 +18,9 @@ add_executable(minibrowser
   src/dom/html.cpp
   src/dom/forms.cpp
 
+  src/css/parser.cpp
+  src/css/cascade.cpp
+
   src/layout/style.cpp
   src/layout/layout.cpp
 

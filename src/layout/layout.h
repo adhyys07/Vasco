@@ -4,8 +4,8 @@
 #include <tuple>
 #include <vector>
 
+#include "css/cascade.h"
 #include "dom/dom.h"
-#include "layout/style.h"
 
 struct FontKey {
     int px = 16;
@@ -24,6 +24,9 @@ struct TextRun {
     FontKey font;
     uint32_t color = 0x000000;
     bool underline = false;
+    bool hidden = false;
+    bool has_background = false;
+    uint32_t background = 0xFFFFFF;
     std::string href;
 };
 
@@ -49,6 +52,7 @@ struct DisplayList {
     std::vector<TextRun> texts;
     std::vector<WidgetBox> widgets;
     int height = 0;
+    uint32_t background = 0xFFFFFF;
 };
 
 class FontMetrics {
@@ -61,5 +65,5 @@ public:
 
 constexpr int kBaseFontPx = 16;
 
-DisplayList layout_document(const Node* document, int viewport_width, FontMetrics& metrics,
-                            const Node* focused = nullptr);
+DisplayList layout_document(const Node* document, const StyleMap& styles, int viewport_width,
+                            FontMetrics& metrics, const Node* focused = nullptr);

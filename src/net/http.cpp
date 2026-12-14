@@ -319,8 +319,8 @@ struct Cookie {
     std::string value;
     std::string domain;
     std::string path;
+    bool host_only = true;
     bool secure = false;
-    bool http_only = true;
 };
 
 std::vector<Cookie>& cookie_jar() {
@@ -341,20 +341,25 @@ bool path_matches(const std::string& path, const std::string& cookie_path) {
            path[cookie_path.size()] == '/';
 }
 
-bool domain_matches(const std::string& host, const std::string& domain) {
-    if (host == domain) return true;
-    if (host.size() <= domain.size()) return false;
-    return host.compare(host.size() - domain.size(), domain.size(), domain) == 0 &&
-           host[host.size() - domain.size() - 1] == '.';
+bool date_in_past(const std::string& date) {
+    for (size_t i = 0; i + 4 <= date.size(); i++) {
+        bool four_digits = true;
+        for (size_t k = i; k < i + 4; k++) {
+            if (!std::isdigit((unsigned char)date[k])) four_digits = false;
+        }
+        bool starts_number = i == 0 || !std::isdigit((unsigned char)date[i - 1]);
+        bool ends_number = i + 4 == date.size() || !std::isdigit((unsigned char)date[i + 4]);
+        if (four_digits && starts_number && ends_number) {
+            std::time_t now = std::time(nullptr);
+            std::tm* utc = std::gmtime(&now);
+            int this_year = utc ? utc->tm_year + 1900 : 1970;
+            return std::atoi(date.substr(i, 4).c_str()) < this_year;
+        }
+    }
+    return false;
 }
 
-bool path_matches(const std::string& path, const std::string& cookie_path) {
-    if (path.compare(0, cookie_path.size(), cookie_path) != 0) return false;
-    return path.size() == cookie_path.size() || cookie_path.back() == '/' ||
-           path[cookie_path.size()] == '/';
-}
-
-void store_cookies(const Url& url, const std::string& header) {
+void store_cookie(const Url& url, const std::string& header) {
     size_t semi = header.find(';');
     std::string pair = header.substr(0, semi);
     size_t eq = pair.find('=');

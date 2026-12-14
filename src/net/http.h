@@ -1,13 +1,14 @@
 #pragma once
 #include <map>
 #include <string>
+#include <vector>
 
 #include "net/url.h"
 
 struct HttpResponse {
-	int status = 0;
-	std::map<std::string, std::string> headers; 
-    std::vector<std::string> set_cookie;
+    int status = 0;
+    std::map<std::string, std::string> headers;
+    std::vector<std::string> set_cookies;
     std::string body;
 };
 

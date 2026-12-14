@@ -1,10 +1,15 @@
 #include <SDL.h>
 
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "css/cascade.h"
+#include "css/css.h"
 #include "dom/dom.h"
 #include "dom/forms.h"
 #include "dom/html.h"
@@ -62,6 +67,60 @@ bool contains(const WidgetBox& box, int x, int y) {
     return x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
 }
 
+std::string lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string trim(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t\r\n\f");
+    if (start == std::string::npos) return "";
+    size_t end = s.find_last_not_of(" \t\r\n\f");
+    return s.substr(start, end - start + 1);
+}
+
+bool has_token(const std::string& list, const std::string& token) {
+    std::string l = lower(list);
+    size_t i = 0;
+    while (i < l.size()) {
+        while (i < l.size() && std::isspace((unsigned char)l[i])) i++;
+        size_t start = i;
+        while (i < l.size() && !std::isspace((unsigned char)l[i])) i++;
+        if (l.compare(start, i - start, token) == 0 && i - start == token.size()) return true;
+    }
+    return false;
+}
+
+const Node* find_refresh(const Node* node) {
+    if (node->type == NodeType::Element) {
+        if (node->tag == "template") return nullptr;
+        if (node->tag == "meta" && lower(node->attr("http-equiv")) == "refresh") return node;
+    }
+    for (const auto& child : node->children) {
+        if (const Node* found = find_refresh(child.get())) return found;
+    }
+    return nullptr;
+}
+
+bool refresh_target(const std::string& content, std::string& target) {
+    size_t sep = content.find_first_of(";,");
+    double delay = std::atof(content.substr(0, sep).c_str());
+    if (delay > 2 || sep == std::string::npos) return false;
+    std::string rest = trim(content.substr(sep + 1));
+    if (lower(rest.substr(0, 4)) == "url=") rest = trim(rest.substr(4));
+    if (!rest.empty() && (rest[0] == '\'' || rest[0] == '"')) {
+        char quote = rest[0];
+        size_t end = rest.find(quote, 1);
+        rest = rest.substr(1, end == std::string::npos ? std::string::npos : end - 1);
+    }
+    target = trim(rest);
+    return !target.empty();
+}
+
+constexpr int kStylesheetBudget = 30;
+constexpr int kMaxImportDepth = 3;
+constexpr int kMaxRefreshHops = 3;
+
 struct Browser {
     Renderer renderer;
     Chrome chrome;
@@ -73,6 +132,106 @@ struct Browser {
     int scroll = 0;
     bool needs_paint = true;
     const Node* focused_control = nullptr;
+    std::vector<Stylesheet> stylesheets;
+    std::map<std::string, std::string> css_cache;
+    StyleMap styles;
+    int styled_width = -1;
+    int styled_height = -1;
+    bool has_refresh = false;
+    Url refresh_url;
+
+    bool fetch_css(const Url& url, std::string& css, int& budget) {
+        std::string key = url.to_string();
+        auto it = css_cache.find(key);
+        if (it != css_cache.end()) {
+            css = it->second;
+            return true;
+        }
+        if (budget <= 0) return false;
+        budget--;
+
+        HttpResponse response;
+        Url final_url;
+        std::string err;
+        if (!http_get(url, response, final_url, err) || response.status >= 400) {
+            std::printf("css: %s failed: %s\n", key.c_str(),
+                        err.empty() ? std::to_string(response.status).c_str() : err.c_str());
+            return false;
+        }
+        std::printf("css: %s (%zu bytes)\n", key.c_str(), response.body.size());
+        css_cache[key] = response.body;
+        css = response.body;
+        return true;
+    }
+
+    void add_sheet(const std::string& css, const Url& base, std::vector<std::string> media,
+                   int depth, int& budget) {
+        Stylesheet sheet = parse_stylesheet(css);
+        for (const CssImport& import : sheet.imports) {
+            if (depth >= kMaxImportDepth) break;
+            Url url;
+            std::string err;
+            std::string text;
+            if (!resolve_url(base, import.url, url, err) || !fetch_css(url, text, budget)) continue;
+            std::vector<std::string> nested = media;
+            if (!trim(import.media).empty()) nested.push_back(import.media);
+            add_sheet(text, url, nested, depth + 1, budget);
+        }
+        for (StyleRule& rule : sheet.rules) {
+            rule.media.insert(rule.media.begin(), media.begin(), media.end());
+        }
+        stylesheets.push_back(std::move(sheet));
+    }
+
+    void collect_stylesheets(const Node* node, int& budget) {
+        if (node->type == NodeType::Element) {
+            if (node->tag == "template") return;
+            std::vector<std::string> media;
+            std::string media_attr = trim(node->attr("media"));
+            if (!media_attr.empty()) media.push_back(media_attr);
+
+            if (node->tag == "style") {
+                std::string type = lower(trim(node->attr("type")));
+                if (type.empty() || type == "text/css") {
+                    add_sheet(text_content(node), current, media, 0, budget);
+                }
+                return;
+            }
+            const std::string& href = node->attr("href");
+            if (node->tag == "link" && has_token(node->attr("rel"), "stylesheet") &&
+                !has_token(node->attr("rel"), "alternate") && !href.empty()) {
+                Url url;
+                std::string err;
+                std::string css;
+                if (resolve_url(current, href, url, err) && fetch_css(url, css, budget)) {
+                    add_sheet(css, url, media, 0, budget);
+                }
+            }
+        }
+        for (const auto& child : node->children) collect_stylesheets(child.get(), budget);
+    }
+
+    void load_stylesheets() {
+        stylesheets.clear();
+        css_cache.clear();
+        int budget = kStylesheetBudget;
+        if (document) collect_stylesheets(document.get(), budget);
+        size_t rules = 0;
+        for (const Stylesheet& sheet : stylesheets) rules += sheet.rules.size();
+        std::printf("css: %zu stylesheets, %zu rules\n", stylesheets.size(), rules);
+    }
+
+    void find_meta_refresh() {
+        has_refresh = false;
+        const Node* meta = document ? find_refresh(document.get()) : nullptr;
+        std::string target;
+        if (!meta || !refresh_target(meta->attr("content"), target)) return;
+        std::string err;
+        if (resolve_url(current, target, refresh_url, err) &&
+            refresh_url.to_string() != current.to_string()) {
+            has_refresh = true;
+        }
+    }
 
     void viewport(int& w, int& h) {
         renderer.window_size(w, h);
@@ -81,21 +240,30 @@ struct Browser {
         if (h < 0) h = 0;
     }
 
-    void load(const Url& url, bool push_history, const FormSubmission* form = nullptr) {
-        chrome.set_url(url.to_string());
-        paint();
+    void load(const Url& start, bool push_history, const FormSubmission* form = nullptr) {
+        Url url = start;
+        for (int hop = 0;; hop++) {
+            chrome.set_url(url.to_string());
+            paint();
 
-        HttpResponse response;
-        Url final_url;
-        std::string err;
-        bool ok = form ? http_post(url, form->body, "application/x-www-form-urlencoded", current,
-                                   response, final_url, err)
-                       : http_get(url, response, final_url, err);
-        if (ok) {
-            show(response.body, final_url, push_history);
-        } else {
-            std::printf("load failed: %s\n", err.c_str());
-            show(error_page(err, url.to_string()), url, push_history);
+            HttpResponse response;
+            Url final_url;
+            std::string err;
+            bool ok = form ? http_post(url, form->body, "application/x-www-form-urlencoded",
+                                       current, response, final_url, err)
+                           : http_get(url, response, final_url, err);
+            if (ok) {
+                show(response.body, final_url, push_history);
+            } else {
+                std::printf("load failed: %s\n", err.c_str());
+                show(error_page(err, url.to_string()), url, push_history);
+            }
+
+            if (!has_refresh || hop + 1 >= kMaxRefreshHops) break;
+            std::printf("meta refresh -> %s\n", refresh_url.to_string().c_str());
+            url = refresh_url;
+            form = nullptr;
+            push_history = false;
         }
     }
 
@@ -117,6 +285,10 @@ struct Browser {
         chrome.set_url(current.to_string());
         chrome.set_can_go_back(!history.empty());
         scroll = 0;
+        styles.clear();
+        styled_width = styled_height = -1;
+        load_stylesheets();
+        find_meta_refresh();
         relayout();
     }
 
@@ -139,7 +311,12 @@ struct Browser {
     void relayout() {
         int w = 0, h = 0;
         viewport(w, h);
-        display_list = layout_document(document.get(), w, renderer, focused_control);
+        if (w != styled_width || h != styled_height) {
+            styles = compute_styles(document.get(), stylesheets, w, h);
+            styled_width = w;
+            styled_height = h;
+        }
+        display_list = layout_document(document.get(), styles, w, renderer, focused_control);
         clamp_scroll();
         needs_paint = true;
     }
@@ -339,13 +516,21 @@ struct Browser {
         load(previous, false);
     }
 
-    void paint() {
+    void paint(const char* screenshot = nullptr) {
         int w = 0, h = 0;
         renderer.window_size(w, h);
         renderer.begin_frame();
-        renderer.draw_list(display_list, 0, kToolbarHeight - scroll,
-                           Rect{0, kToolbarHeight, w, h - kToolbarHeight});
+        Rect page{0, kToolbarHeight, w, h - kToolbarHeight};
+        renderer.fill_rect(page, display_list.background);
+        renderer.draw_list(display_list, 0, kToolbarHeight - scroll, page);
         renderer.draw_list(chrome.build(w, renderer), 0, 0, Rect{0, 0, w, kToolbarHeight});
+        if (screenshot) {
+            if (renderer.save_screenshot(screenshot)) {
+                std::printf("saved %s\n", screenshot);
+            } else {
+                std::printf("could not save %s: %s\n", screenshot, SDL_GetError());
+            }
+        }
         renderer.end_frame();
         needs_paint = false;
     }
@@ -370,11 +555,14 @@ void dump_page(const Url& url) {
 int main(int argc, char* argv[]) {
     std::string url_text = kDefaultUrl;
     bool dump_only = false;
+    std::string screenshot;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         if (arg == "--dump") {
             dump_only = true;
+        } else if (arg == "--screenshot" && i + 1 < argc) {
+            screenshot = argv[++i];
         } else if (!arg.empty() && arg[0] != '-') {
             url_text = arg;
         }
@@ -403,6 +591,11 @@ int main(int argc, char* argv[]) {
     SDL_StopTextInput();
 
     browser.load(url, false);
+    if (!screenshot.empty()) {
+        browser.paint(screenshot.c_str());
+        browser.renderer.shutdown();
+        return 0;
+    }
 
     bool running = true;
     while (running) {

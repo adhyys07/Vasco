@@ -7,8 +7,11 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "css/animation.h"
 #include "css/cascade.h"
 #include "css/css.h"
 #include "dom/dom.h"
@@ -18,6 +21,7 @@
 #include "net/http.h"
 #include "net/url.h"
 #include "ui/chrome.h"
+#include "ui/images.h"
 #include "ui/render.h"
 #include "js/js.h"
 #include "ext/extensions.h"
@@ -127,6 +131,192 @@ bool refresh_target(const std::string& content, std::string& target) {
     return !target.empty();
 }
 
+std::string absolutize_urls(const std::string& value, const Url& base) {
+    std::string low = lower(value);
+    std::string out;
+    size_t i = 0;
+    for (;;) {
+        size_t at = low.find("url(", i);
+        if (at == std::string::npos) break;
+        if (at > 0 && (std::isalnum((unsigned char)low[at - 1]) || low[at - 1] == '-')) {
+            out += value.substr(i, at + 4 - i);
+            i = at + 4;
+            continue;
+        }
+        size_t open = at + 4;
+        while (open < value.size() && std::isspace((unsigned char)value[open])) open++;
+        size_t close;
+        std::string raw;
+        if (open < value.size() && (value[open] == '"' || value[open] == '\'')) {
+            size_t end_quote = value.find(value[open], open + 1);
+            if (end_quote == std::string::npos) break;
+            raw = value.substr(open + 1, end_quote - open - 1);
+            close = value.find(')', end_quote);
+        } else {
+            close = value.find(')', open);
+            if (close != std::string::npos) raw = trim(value.substr(open, close - open));
+        }
+        if (close == std::string::npos) break;
+        out += value.substr(i, at - i);
+        Url resolved;
+        std::string err;
+        if (raw.empty() || raw[0] == '#' || lower(raw.substr(0, 5)) == "data:" ||
+            !resolve_url(base, raw, resolved, err)) {
+            out += value.substr(at, close + 1 - at);
+        } else {
+            out += "url(\"" + resolved.to_string() + "\")";
+        }
+        i = close + 1;
+    }
+    out += value.substr(i);
+    return out;
+}
+
+void absolutize_sheet(Stylesheet& sheet, const Url& base) {
+    auto fix = [&](std::vector<Declaration>& declarations) {
+        for (Declaration& d : declarations) {
+            if (lower(d.value).find("url(") != std::string::npos) d.value = absolutize_urls(d.value, base);
+        }
+    };
+    for (StyleRule& rule : sheet.rules) fix(rule.declarations);
+    for (KeyframesRule& keyframes : sheet.keyframes) {
+        for (Keyframe& frame : keyframes.frames) fix(frame.declarations);
+    }
+}
+
+std::string pick_srcset(const std::string& srcset, int viewport_width) {
+    struct Candidate {
+        std::string url;
+        double density = 0;
+        double width = 0;
+    };
+    std::vector<Candidate> list;
+    size_t i = 0;
+    while (i < srcset.size()) {
+        while (i < srcset.size() && (std::isspace((unsigned char)srcset[i]) || srcset[i] == ',')) i++;
+        size_t start = i;
+        while (i < srcset.size() && !std::isspace((unsigned char)srcset[i])) i++;
+        std::string url = srcset.substr(start, i - start);
+        bool ended = false;
+        while (!url.empty() && url.back() == ',') {
+            url.pop_back();
+            ended = true;
+        }
+        Candidate c;
+        c.url = url;
+        if (!ended) {
+            size_t comma = srcset.find(',', i);
+            std::string descriptors = srcset.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
+            i = comma == std::string::npos ? srcset.size() : comma + 1;
+            std::string d = lower(trim(descriptors));
+            if (!d.empty()) {
+                double v = std::atof(d.c_str());
+                if (d.back() == 'x') c.density = v;
+                if (d.back() == 'w') c.width = v;
+            }
+        }
+        if (c.density == 0 && c.width == 0) c.density = 1;
+        if (!c.url.empty()) list.push_back(c);
+    }
+    if (list.empty()) return "";
+
+    const Candidate* best = nullptr;
+    for (const Candidate& c : list) {
+        if (c.width > 0) {
+            bool fits = c.width >= viewport_width;
+            if (!best || (fits && (best->width < viewport_width || c.width < best->width)) ||
+                (!fits && best->width < viewport_width && c.width > best->width)) {
+                best = &c;
+            }
+        } else {
+            bool fits = c.density >= 1;
+            if (!best || (fits && (best->density < 1 || c.density < best->density)) ||
+                (!fits && best->density < 1 && c.density > best->density)) {
+                best = &c;
+            }
+        }
+    }
+    return best ? best->url : list.front().url;
+}
+
+bool supported_image_type(const std::string& type) {
+    std::string t = lower(trim(type));
+    if (t.empty()) return true;
+    for (const char* ok : {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/avif",
+                           "image/jxl", "image/svg+xml", "image/bmp", "image/x-icon", "image/vnd.microsoft.icon",
+                           "image/tiff", "image/apng"}) {
+        if (t == ok) return true;
+    }
+    return false;
+}
+
+std::string hex_color(uint32_t rgb) {
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "#%06X", (unsigned)(rgb & 0xFFFFFF));
+    return buf;
+}
+
+std::string escape_xml(const std::string& text) {
+    std::string out;
+    for (char c : text) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            default: out += c; break;
+        }
+    }
+    return out;
+}
+
+std::string replace_current_color(const std::string& value, const std::string& color) {
+    std::string low = lower(value);
+    std::string out;
+    size_t i = 0;
+    for (size_t at; (at = low.find("currentcolor", i)) != std::string::npos; i = at + 12) {
+        out += value.substr(i, at - i) + color;
+    }
+    return out + value.substr(i);
+}
+
+// The HTML parser lower-cases names; SVG needs these in camel case.
+const std::map<std::string, std::string>& svg_names() {
+    static const std::map<std::string, std::string> names = {
+        {"viewbox", "viewBox"},
+        {"preserveaspectratio", "preserveAspectRatio"},
+        {"lineargradient", "linearGradient"},
+        {"radialgradient", "radialGradient"},
+        {"gradientunits", "gradientUnits"},
+        {"gradienttransform", "gradientTransform"},
+        {"spreadmethod", "spreadMethod"},
+        {"clippath", "clipPath"},
+        {"clippathunits", "clipPathUnits"},
+        {"textpath", "textPath"},
+        {"foreignobject", "foreignObject"},
+        {"patternunits", "patternUnits"},
+        {"patterntransform", "patternTransform"},
+        {"markerwidth", "markerWidth"},
+        {"markerheight", "markerHeight"},
+        {"refx", "refX"},
+        {"refy", "refY"},
+    };
+    return names;
+}
+
+std::string svg_name(const std::string& name) {
+    auto it = svg_names().find(name);
+    return it == svg_names().end() ? name : it->second;
+}
+
+const Node* find_by_id(const Node* node, const std::string& id) {
+    if (node->type == NodeType::Element && node->attr("id") == id) return node;
+    for (const auto& child : node->children) {
+        if (const Node* found = find_by_id(child.get(), id)) return found;
+    }
+    return nullptr;
+}
+
 constexpr int kStylesheetBudget = 30;
 constexpr int kMaxImportDepth = 3;
 constexpr int kMaxRefreshHops = 3;
@@ -155,6 +345,14 @@ struct Browser {
     bool has_extension_navigation = false;
     Url extension_navigation;
     int navigation_depth = 0;
+    ImageStore images;
+    ImageMap image_map;
+    bool images_dirty = true;
+    Animator animator;
+    int mouse_x = -1;
+    int mouse_y = -1;
+    int favicon = -2;
+    bool favicon_shown = false;
     JsEngine js;
 
     bool fetch_css(const Url& url, std::string& css, int& budget) {
@@ -197,6 +395,7 @@ struct Browser {
         for (StyleRule& rule : sheet.rules) {
             rule.media.insert(rule.media.begin(), media.begin(), media.end());
         }
+        absolutize_sheet(sheet, base);
         stylesheets.push_back(std::move(sheet));
     }
 
@@ -239,6 +438,7 @@ struct Browser {
         size_t rules = 0;
         for (const Stylesheet& sheet : stylesheets) rules += sheet.rules.size();
         std::printf("css: %zu stylesheets, %zu rules\n", stylesheets.size(), rules);
+        animator.set_keyframes(stylesheets);
     }
 
     void find_meta_refresh() {
@@ -262,6 +462,7 @@ struct Browser {
 
     void load(const Url& start, bool push_history, const FormSubmission* form = nullptr) {
         Url url = start;
+        renderer.set_cursor(Cursor::Progress);
         for (int hop = 0;; hop++) {
             chrome.set_url(url.to_string());
             paint();
@@ -292,6 +493,8 @@ struct Browser {
             push_history = false;
         }
         after_js();
+        renderer.set_cursor(Cursor::Default);
+        update_cursor();
     }
 
     void show(const std::string& html, const Url& url, bool push_history) {
@@ -306,6 +509,12 @@ struct Browser {
         styles.clear();
         display_list = DisplayList{};
         js.reset();
+        images.clear();
+        image_map.clear();
+        images_dirty = true;
+        animator.reset();
+        favicon = -2;
+        favicon_shown = false;
         document = parse_html(html);
 
         int w = 0, h = 0;
@@ -384,14 +593,242 @@ struct Browser {
         js.run_timers();
         extensions.run_timers();
         after_js();
+        tick_animations();
+    }
+
+    void tick_animations() {
+        if (animator.due(animation_clock_ms())) relayout();
+        if (images.frames_advanced()) needs_paint = true;
     }
 
     int next_timer_delay() {
-        int page = js.next_timer_delay();
-        int background = extensions.next_timer_delay();
-        if (page < 0) return background;
-        if (background < 0) return page;
-        return std::min(page, background);
+        auto merge = [](int a, int b) { return a < 0 ? b : (b < 0 ? a : std::min(a, b)); };
+        int delay = merge(js.next_timer_delay(), extensions.next_timer_delay());
+        delay = merge(delay, animator.next_frame_delay(animation_clock_ms()));
+        return merge(delay, images.next_frame_delay());
+    }
+
+    void start_images() {
+        ExtensionManager* ext = &extensions;
+        images.start([ext](const Url& url, HttpResponse& out, Url& final_url, std::string& err) {
+            if (is_extension_url(url)) return ext->fetch(url, out, final_url, err);
+            return http_get(url, out, final_url, err);
+        });
+        renderer.set_images(&images);
+    }
+
+    int request_image(const std::string& raw) {
+        std::string src = trim(raw);
+        if (src.empty()) return -1;
+        if (lower(src.substr(0, 5)) == "data:") return images.request_data_url(src);
+        Url url;
+        std::string err;
+        if (!resolve_url(current, src, url, err)) return -1;
+        return images.request(url);
+    }
+
+    ImageRef image_ref(int id) const {
+        ImageRef ref;
+        ref.id = id;
+        ImageStore::Info info = images.info(id);
+        ref.ready = info.ready;
+        ref.failed = info.failed;
+        ref.width = info.width;
+        ref.height = info.height;
+        return ref;
+    }
+
+    std::string pick_image_source(const Node* img) const {
+        int w = 0, h = 0;
+        renderer.window_size(w, h);
+        const Node* picture = img->parent;
+        if (picture && picture->type == NodeType::Element && picture->tag == "picture") {
+            for (const auto& child : picture->children) {
+                if (child.get() == img) break;
+                const Node* source = child.get();
+                if (source->type != NodeType::Element || source->tag != "source") continue;
+                if (!supported_image_type(source->attr("type"))) continue;
+                std::string media = trim(source->attr("media"));
+                if (!media.empty() && !media_matches(media, w, h)) continue;
+                std::string srcset = source->attr("srcset");
+                if (srcset.empty()) srcset = source->attr("data-srcset");
+                std::string picked = pick_srcset(srcset, w);
+                if (!picked.empty()) return picked;
+            }
+        }
+
+        std::string src = trim(img->attr("src"));
+        bool placeholder = src.empty() || lower(src.substr(0, 5)) == "data:";
+        std::string picked = pick_srcset(img->attr("srcset"), w);
+        if (!picked.empty()) return picked;
+        if (!placeholder) return src;
+        picked = pick_srcset(img->attr("data-srcset"), w);
+        if (!picked.empty()) return picked;
+        for (const char* lazy : {"data-src", "data-lazy-src", "data-original", "data-lazy"}) {
+            std::string value = trim(img->attr(lazy));
+            if (!value.empty()) return value;
+        }
+        return src;
+    }
+
+    void svg_markup(const Node* node, const std::string& color, std::string& out, int depth) const {
+        if (depth > 64 || out.size() > 512 * 1024) return;
+        if (node->type == NodeType::Text) {
+            out += escape_xml(node->text);
+            return;
+        }
+        if (node->type != NodeType::Element || node->tag == "script" || node->tag == "style") return;
+
+        if (node->tag == "use") {
+            std::string href = node->attr("href");
+            if (href.empty()) href = node->attr("xlink:href");
+            const Node* target = href.size() > 1 && href[0] == '#' ? find_by_id(document.get(), href.substr(1))
+                                                                     : nullptr;
+            if (!target || is_connected(node, target)) return;
+            std::string x = node->attr("x");
+            std::string y = node->attr("y");
+            out += "<g";
+            if (!x.empty() || !y.empty()) {
+                out += " transform=\"translate(" + escape_xml(x.empty() ? "0" : x) + " " +
+                       escape_xml(y.empty() ? "0" : y) + ")\"";
+            }
+            for (const auto& kv : node->attrs) {
+                if (kv.first == "fill" || kv.first == "stroke" || kv.first == "style" || kv.first == "opacity") {
+                    out += " " + kv.first + "=\"" + escape_xml(replace_current_color(kv.second, color)) + "\"";
+                }
+            }
+            out += ">";
+            if (target->tag == "symbol") {
+                for (const auto& child : target->children) svg_markup(child.get(), color, out, depth + 1);
+            } else {
+                svg_markup(target, color, out, depth + 1);
+            }
+            out += "</g>";
+            return;
+        }
+
+        std::string tag = svg_name(node->tag);
+        bool root = depth == 0;
+        out += "<" + tag;
+        bool has_ns = false;
+        for (const auto& kv : node->attrs) {
+            if (kv.first == "xmlns") has_ns = true;
+            if (root && (kv.first == "width" || kv.first == "height") &&
+                kv.second.find('%') != std::string::npos) {
+                continue;
+            }
+            out += " " + svg_name(kv.first) + "=\"" + escape_xml(replace_current_color(kv.second, color)) + "\"";
+        }
+        if (root && !has_ns) out += " xmlns=\"http://www.w3.org/2000/svg\"";
+        if (root && !node->attrs.count("fill")) out += " fill=\"" + color + "\"";
+        out += ">";
+        for (const auto& child : node->children) svg_markup(child.get(), color, out, depth + 1);
+        out += "</" + tag + ">";
+    }
+
+    void request_favicon() {
+        favicon = -1;
+        std::string href;
+        std::vector<const Node*> stack{document.get()};
+        while (!stack.empty() && href.empty()) {
+            const Node* n = stack.back();
+            stack.pop_back();
+            if (n->type == NodeType::Element && n->tag == "link" && has_token(n->attr("rel"), "icon")) {
+                href = n->attr("href");
+            }
+            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) stack.push_back(it->get());
+        }
+        if (!href.empty()) {
+            favicon = request_image(href);
+        } else if (current.scheme == "http" || current.scheme == "https") {
+            favicon = request_image("/favicon.ico");
+        }
+    }
+
+    void show_favicon() {
+        if (favicon_shown || favicon < 0 || !images.info(favicon).ready) return;
+        renderer.set_window_icon(favicon);
+        favicon_shown = true;
+    }
+
+    // Finds every <img>, inline <svg>, background-image and url() cursor and asks for it.
+    void gather_images() {
+        images_dirty = false;
+        image_map.clear();
+        if (!document) return;
+        if (favicon == -2) request_favicon();
+        std::vector<const Node*> stack{document.get()};
+        while (!stack.empty()) {
+            const Node* node = stack.back();
+            stack.pop_back();
+            bool descend = true;
+            if (node->type == NodeType::Element) {
+                auto found = styles.find(node);
+                if (found == styles.end() || node->tag == "template" || node->tag == "noscript") continue;
+                const ComputedStyle& s = found->second;
+                NodeImages entry;
+                bool any = false;
+                if (node->tag == "img") {
+                    entry.content = image_ref(request_image(pick_image_source(node)));
+                    any = true;
+                } else if (node->tag == "svg") {
+                    std::string markup;
+                    svg_markup(node, hex_color(s.color), markup, 0);
+                    entry.content = image_ref(images.request_svg(markup));
+                    any = true;
+                    descend = false;
+                }
+                if (!s.background_image.url.empty()) {
+                    entry.background = image_ref(request_image(s.background_image.url));
+                    any = true;
+                }
+                if (!s.cursor_url.empty()) request_image(s.cursor_url);
+                if (any) image_map[node] = entry;
+            } else if (node->type != NodeType::Document) {
+                continue;
+            }
+            if (!descend) continue;
+            for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) stack.push_back(it->get());
+        }
+        show_favicon();
+    }
+
+    void refresh_image_refs() {
+        for (auto& entry : image_map) {
+            if (entry.second.content.id >= 0) entry.second.content = image_ref(entry.second.content.id);
+            if (entry.second.background.id >= 0) entry.second.background = image_ref(entry.second.background.id);
+        }
+    }
+
+    bool in_document(const Node* target) const {
+        if (!document) return false;
+        std::vector<const Node*> stack{document.get()};
+        while (!stack.empty()) {
+            const Node* n = stack.back();
+            stack.pop_back();
+            if (n == target) return true;
+            for (const auto& child : n->children) stack.push_back(child.get());
+        }
+        return false;
+    }
+
+    // Decodes finished: fire load / error on <img>, then lay out with the real sizes.
+    void images_arrived() {
+        images.collect();
+        std::vector<int> done = images.take_finished();
+        if (done.empty()) return;
+        std::vector<std::pair<const Node*, bool>> events;
+        for (const auto& entry : image_map) {
+            const Node* node = entry.first;
+            int id = entry.second.content.id;
+            if (node->tag != "img" || id < 0 || std::find(done.begin(), done.end(), id) == done.end()) continue;
+            events.emplace_back(node, images.info(id).ready);
+        }
+        for (const auto& event : events) {
+            if (in_document(event.first)) js.fire(event.first, event.second ? "load" : "error", false, false);
+        }
+        show_favicon();
+        after_js(true);
     }
 
     void start_extensions() {
@@ -443,15 +880,106 @@ struct Browser {
     void relayout() {
         int w = 0, h = 0;
         viewport(w, h);
-        js.set_viewport(w, h);
+                js.set_viewport(w, h);
+        double now = animation_clock_ms();
         if (w != styled_width || h != styled_height) {
+            StyleMap previous = std::move(styles);
             styles = compute_styles(document.get(), stylesheets, w, h);
+            animator.restyled(previous, styles, now);
             styled_width = w;
             styled_height = h;
+            images_dirty = true;
         }
-        display_list = layout_document(document.get(), styles, w, renderer, focused_control);
+        animator.apply(styles, document.get(), w, h, now);
+        if (images_dirty) {
+            gather_images();
+        } else {
+            refresh_image_refs();
+        }
+        display_list = layout_document(document.get(), styles, w, renderer, focused_control, &image_map);
         clamp_scroll();
         needs_paint = true;
+    }
+
+    struct Hit {
+        const Node* node = nullptr;
+        bool widget = false;
+        WidgetBox box;
+        bool text = false;
+        std::string href;
+    };
+
+    // What is under a point of the page, topmost first: form controls, text, then boxes and images.
+    Hit hit_test(int x, int doc_y) const {
+        Hit hit;
+        for (const WidgetBox& box : display_list.widgets) {
+            if (contains(box, x, doc_y)) {
+                hit.node = box.node;
+                hit.widget = true;
+                hit.box = box;
+                return hit;
+            }
+        }
+        for (auto it = display_list.texts.rbegin(); it != display_list.texts.rend(); ++it) {
+            const TextRun& run = *it;
+            if (!run.hidden && x >= run.x && x < run.x + run.w && doc_y >= run.y && doc_y < run.y + run.h) {
+                hit.node = run.node;
+                hit.text = true;
+                hit.href = run.href;
+                return hit;
+            }
+        }
+        for (auto it = display_list.rects.rbegin(); it != display_list.rects.rend(); ++it) {
+            const RectCmd& r = *it;
+            if (r.node && x >= r.x && x < r.x + r.w && doc_y >= r.y && doc_y < r.y + r.h) {
+                hit.node = r.node;
+                return hit;
+            }
+        }
+        return hit;
+    }
+
+    static std::string link_href(const Node* node) {
+        for (const Node* n = node; n; n = n->parent) {
+            if (n->type == NodeType::Element && n->tag == "a" && n->attrs.count("href")) return n->attr("href");
+        }
+        return "";
+    }
+
+    void update_cursor() {
+        if (mouse_x < 0 || mouse_y < 0) return;
+        if (mouse_y < kToolbarHeight) {
+            int part = chrome.cursor_at(mouse_x, mouse_y);
+            renderer.set_cursor(part == 1 ? Cursor::Text : part == 2 ? Cursor::Pointer : Cursor::Default);
+            return;
+        }
+        Hit hit = hit_test(mouse_x, mouse_y - kToolbarHeight + scroll);
+        auto found = hit.node ? styles.find(hit.node) : styles.end();
+        const ComputedStyle* s = found == styles.end() ? nullptr : &found->second;
+        Cursor cursor = s ? s->cursor : Cursor::Auto;
+        int custom = -1;
+        if (s && !s->cursor_url.empty()) {
+            custom = request_image(s->cursor_url);
+            if (custom >= 0 && !images.info(custom).ready) custom = -1;
+        }
+        if (cursor == Cursor::Auto) {
+            if (hit.widget) {
+                bool typing = hit.box.kind == WidgetKind::TextField || hit.box.kind == WidgetKind::TextArea;
+                cursor = typing ? Cursor::Text : Cursor::Default;
+            } else if (!hit.href.empty() || !link_href(hit.node).empty()) {
+                cursor = Cursor::Pointer;
+            } else {
+                cursor = hit.text ? Cursor::Text : Cursor::Default;
+            }
+        }
+        renderer.set_cursor(cursor, custom, s ? s->cursor_hot_x : 0, s ? s->cursor_hot_y : 0);
+    }
+
+    void mouse_moved(int x, int y) {
+        mouse_x = x;
+        mouse_y = y;
+        if (chrome.hover(x, y)) needs_paint = true;
+        update_cursor();
     }
 
     void clamp_scroll() {
@@ -626,25 +1154,15 @@ struct Browser {
         }
 
         int doc_y = mouse_y - kToolbarHeight + scroll;
-        for (const WidgetBox& box : display_list.widgets) {
-            if (contains(box, mouse_x, doc_y)) {
-                WidgetBox hit = box;
-                activate(hit);
-                return;
-            }
+        Hit hit = hit_test(mouse_x, doc_y);
+        if (hit.widget) {
+            activate(hit.box);
+            return;
         }
         blur_control();
 
-        const Node* target = nullptr;
-        std::string href;
-        for (const TextRun& run : display_list.texts) {
-            if (mouse_x >= run.x && mouse_x < run.x + run.w && doc_y >= run.y &&
-                doc_y < run.y + run.h) {
-                target = run.node;
-                href = run.href;
-                break;
-            }
-        }
+        const Node* target = hit.node;
+        std::string href = hit.href.empty() ? link_href(target) : hit.href;
         if (!target && href.empty()) return;
         bool prevented = target && js.fire(target, "click");
         if (after_js() || prevented || href.empty()) return;
@@ -767,6 +1285,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     SDL_StopTextInput();
+    browser.start_images();
 
     if (use_extensions) {
         char* base = SDL_GetBasePath();
@@ -791,6 +1310,10 @@ int main(int argc, char* argv[]) {
 
     browser.load(url, false);
     if (!screenshot.empty()) {
+        for (int round = 0; round < 3 && browser.images.pending() > 0; round++) {
+            browser.images.wait(8000);
+            browser.images_arrived();  // may lay out and ask for more images
+        }
         for (int i = 0; i < 50; i++) {
             int wait = browser.next_timer_delay();
             if (wait < 0 || wait > 100) break;
@@ -821,22 +1344,23 @@ int main(int argc, char* argv[]) {
                         browser.needs_paint = true;
                     } else if (event.window.event == SDL_WINDOWEVENT_LEAVE) {
                         if (browser.chrome.hover(-1, -1)) browser.needs_paint = true;
+                        browser.mouse_x = browser.mouse_y = -1;
                     }
                     break;
 
                 case SDL_MOUSEMOTION:
-                    if (browser.chrome.hover(event.motion.x, event.motion.y)) {
-                        browser.needs_paint = true;
-                    }
+                    browser.mouse_moved(event.motion.x, event.motion.y);
                     break;
 
                 case SDL_MOUSEWHEEL:
                     browser.scroll_by(-event.wheel.y * kLineScroll);
+                    browser.update_cursor();
                     break;
 
                 case SDL_MOUSEBUTTONDOWN:
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         browser.click(event.button.x, event.button.y);
+                        browser.update_cursor();
                     }
                     break;
 
@@ -890,6 +1414,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 default:
+                    if (event.type != 0 && event.type == browser.images.event_type()) browser.images_arrived();
                     break;
             }
             have_event = SDL_PollEvent(&event) == 1;

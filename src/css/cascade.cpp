@@ -16,7 +16,7 @@ aside, figure, figcaption, form, fieldset, legend, details, summary, hgroup, sea
 table, caption, thead, tbody, tfoot, tr, listing, xmp, plaintext, frameset,
 frame { display: block; }
 head, title, script, style, meta, link, base, template, datalist, area, map, param,
-source, track, dialog, col, colgroup, embed, object, iframe, noembed, noframes, svg,
+source, track, dialog, col, colgroup, embed, object, iframe, noembed, noframes,
 canvas, video, audio, rp, noscript, [hidden], input[type="hidden"] { display: none; }
 dialog[open] { display: block; }
 li { display: list-item; }
@@ -42,7 +42,7 @@ pre, listing, xmp, plaintext { white-space: pre; margin-top: 1em; margin-bottom:
 b, strong, th { font-weight: bold; }
 i, em, cite, var, dfn, address { font-style: italic; }
 u, ins { text-decoration: underline; }
-a:link { color: #0000ee; text-decoration: underline; }
+a:link { color: #0000ee; text-decoration: underline; cursor: pointer; }
 small, sub, sup { font-size: smaller; }
 big { font-size: larger; }
 hr { border-top: 1px solid #a0a0a0; margin-top: 0.5em; margin-bottom: 0.5em; }
@@ -829,9 +829,42 @@ void set_sides(std::unordered_map<std::string, std::string>& out, const std::str
     out[prefix + "left" + suffix] = left;
 }
 
+std::string unprefixed(const std::string& prop) {
+    for (const char* vendor : {"-webkit-", "-moz-", "-o-", "-ms-"}) {
+        if (!starts_with(prop, vendor)) continue;
+        std::string bare = prop.substr(std::strlen(vendor));
+        if (starts_with(bare, "animation") || starts_with(bare, "transition") || starts_with(bare, "transform")) {
+            return bare;
+        }
+    }
+    return prop;
+}
+
+std::string space_slashes(const std::string& s) {
+    std::string out;
+    int depth = 0;
+    char quote = 0;
+    for (char c : s) {
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '(') {
+            depth++;
+        } else if (c == ')' && depth > 0) {
+            depth--;
+        } else if (c == '/' && depth == 0) {
+            out += " / ";
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
 void expand(const std::string& raw_prop, const std::string& value,
             std::unordered_map<std::string, std::string>& out) {
-    std::string prop = logical_to_physical(raw_prop);
+    std::string prop = unprefixed(logical_to_physical(raw_prop));
     std::string lower = to_lower(trim(value));
     bool global = is_global_keyword(lower);
     std::vector<std::string> tokens =
@@ -881,9 +914,11 @@ void expand(const std::string& raw_prop, const std::string& value,
             out["border-" + side + "-style"] = style;
             out["border-" + side + "-color"] = color;
         }
-    } else if (prop == "background") {
+    }   else if (prop == "background") {
+        static const char* const longhands[] = {"background-color", "background-image", "background-repeat",
+                                                "background-size", "background-position"};
         if (global) {
-            out["background-color"] = lower;
+            for (const char* p : longhands) out[p] = lower;
             return;
         }
         std::vector<std::string> layers = split_top_level(value, ',');
@@ -895,7 +930,43 @@ void expand(const std::string& raw_prop, const std::string& value,
                 if (parse_color(token, 0, parsed, transparent)) color = token;
             }
         }
+        std::string image = "none", repeat = "repeat", position = "0% 0%", size = "auto";
+        for (const std::string& layer : layers) {
+            std::string layer_image, layer_repeat, layer_position, layer_size;
+            bool after_slash = false;
+            for (const std::string& token : split_top_level(space_slashes(layer), ' ')) {
+                std::string t = to_lower(token);
+                uint32_t parsed = 0;
+                bool transparent = false;
+                bool function = t.find('(') != std::string::npos && !starts_with(t, "calc(");
+                if (t == "/") {
+                    after_slash = true;
+                } else if (starts_with(t, "url(") || starts_with(t, "image-set(") ||
+                           starts_with(t, "-webkit-image-set(")) {
+                    layer_image = token;
+                } else if (t == "repeat" || t == "repeat-x" || t == "repeat-y" || t == "no-repeat" ||
+                           t == "space" || t == "round") {
+                    layer_repeat += (layer_repeat.empty() ? "" : " ") + t;
+                } else if (t == "none" || t == "scroll" || t == "fixed" || t == "local" || t == "text" ||
+                           ends_with(t, "-box") || function || parse_color(token, 0, parsed, transparent)) {
+                    continue;
+                } else {
+                    std::string& target = after_slash ? layer_size : layer_position;
+                    target += (target.empty() ? "" : " ") + t;
+                }
+            }
+            if (layer_image.empty()) continue;
+            image = layer_image;
+            if (!layer_repeat.empty()) repeat = layer_repeat;
+            if (!layer_position.empty()) position = layer_position;
+            if (!layer_size.empty()) size = layer_size;
+            break;
+        }
         out["background-color"] = color;
+        out["background-image"] = image;
+        out["background-repeat"] = repeat;
+        out["background-position"] = position;
+        out["background-size"] = size;
     } else if (prop == "font") {
         if (global) {
             out["font-style"] = out["font-weight"] = out["font-size"] = out["font-family"] = lower;
@@ -938,6 +1009,62 @@ void expand(const std::string& raw_prop, const std::string& value,
             type = t;
         }
         out["list-style-type"] = type;
+        } else if (prop == "animation" || prop == "transition") {
+        bool animation = prop == "animation";
+        static const char* const animation_parts[] = {
+            "animation-name", "animation-duration", "animation-timing-function", "animation-delay",
+            "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state"};
+        static const char* const transition_parts[] = {"transition-property", "transition-duration",
+                                                       "transition-timing-function", "transition-delay"};
+        if (global) {
+            if (animation) {
+                for (const char* p : animation_parts) out[p] = lower;
+            } else {
+                for (const char* p : transition_parts) out[p] = lower;
+            }
+            return;
+        }
+        std::vector<std::string> lists[8];
+        for (const std::string& layer : split_top_level(value, ',')) {
+            std::string name = animation ? "none" : "all", duration = "0s", timing = "ease", delay = "0s";
+            std::string count = "1", direction = "normal", fill = "none", state = "running";
+            int times = 0;
+            for (const std::string& token : split_top_level(layer, ' ')) {
+                std::string t = to_lower(token);
+                bool number = std::isdigit((unsigned char)t[0]) || t[0] == '.' || t[0] == '-' || t[0] == '+';
+                if (number && ends_with(t, "s")) {
+                    (times++ == 0 ? duration : delay) = t;
+                } else if (t == "linear" || starts_with(t, "ease") || starts_with(t, "cubic-bezier(") ||
+                           starts_with(t, "steps(") || starts_with(t, "linear(") || t == "step-start" ||
+                           t == "step-end") {
+                    timing = t;
+                } else if (animation && (t == "infinite" || number)) {
+                    count = t;
+                } else if (animation && (t == "normal" || t == "reverse" || t == "alternate" ||
+                                         t == "alternate-reverse")) {
+                    direction = t;
+                } else if (animation && (t == "forwards" || t == "backwards" || t == "both")) {
+                    fill = t;
+                } else if (animation && (t == "running" || t == "paused")) {
+                    state = t;
+                } else {
+                    name = animation ? token : t;  
+                }
+            }
+            const std::string parts[8] = {name, duration, timing, delay, count, direction, fill, state};
+            for (int k = 0; k < 8; k++) lists[k].push_back(parts[k]);
+        }
+        auto join = [](const std::vector<std::string>& list) {
+            std::string joined;
+            for (const std::string& item : list) joined += (joined.empty() ? "" : ", ") + item;
+            return joined;
+        };
+        if (animation) {
+            for (int k = 0; k < 8; k++) out[animation_parts[k]] = join(lists[k]);
+        } else {
+            static const int from[] = {0, 1, 2, 3};
+            for (int k = 0; k < 4; k++) out[transition_parts[k]] = join(lists[from[k]]);
+        }
     } else if (prop == "flex-flow") {
         for (const std::string& token : tokens) {
             std::string t = to_lower(token);
@@ -952,7 +1079,7 @@ bool is_inherited(const std::string& p) {
     return p == "color" || p == "font-size" || p == "font-weight" || p == "font-style" ||
            p == "font-family" || p == "text-align" || p == "white-space" ||
            p == "list-style-type" || p == "text-transform" || p == "visibility" ||
-           p == "text-decoration-line";
+           p == "text-decoration-line" || p == "cursor";
 }
 
 void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& s) {
@@ -1012,6 +1139,22 @@ void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& 
         d.border_color[side] = s.border_color[side];
         d.border_color_set[side] = s.border_color_set[side];
         d.border_visible[side] = s.border_visible[side];
+    } else if (p == "cursor") {
+        d.cursor = s.cursor;
+        d.cursor_url = s.cursor_url;
+        d.cursor_hot_x = s.cursor_hot_x;
+        d.cursor_hot_y = s.cursor_hot_y;
+    } else if (p == "opacity") {
+        d.opacity = s.opacity;
+        d.opacity_zero = s.opacity_zero;
+    } else if (p == "transform") {
+        d.transform = s.transform;
+    } else if (p == "object-fit") {
+        d.object_fit = s.object_fit;
+    } else if (starts_with(p, "background-")) {
+        d.background_image = s.background_image;
+    } else if (starts_with(p, "animation") || starts_with(p, "transition")) {
+        d.motion = s.motion;
     }
 }
 
@@ -1321,6 +1464,267 @@ private:
     }
 };
 
+constexpr double kPi = 3.14159265358979323846;
+
+std::string css_unquote(const std::string& s) {
+    std::string t = trim(s);
+    if (t.size() >= 2 && (t[0] == '"' || t[0] == '\'') && t.back() == t[0]) return t.substr(1, t.size() - 2);
+    return t;
+}
+
+std::string first_url(const std::string& value) {
+    std::string l = to_lower(value);
+    size_t at = l.find("url(");
+    if (at == std::string::npos) {
+        size_t set = l.find("image-set(");
+        if (set == std::string::npos) return "";
+        size_t quote = value.find_first_of("\"'", set);
+        if (quote == std::string::npos) return "";
+        size_t end = value.find(value[quote], quote + 1);
+        return end == std::string::npos ? "" : value.substr(quote + 1, end - quote - 1);
+    }
+    size_t close = matching_paren(value, at + 3);
+    if (close == std::string::npos) return "";
+    return css_unquote(value.substr(at + 4, close - at - 4));
+}
+
+bool parse_angle(const std::string& raw, float& deg) {
+    std::string t = to_lower(trim(raw));
+    char* end = nullptr;
+    double n = std::strtod(t.c_str(), &end);
+    if (end == t.c_str()) return false;
+    std::string unit = trim(end);
+    if (unit == "deg" || (unit.empty() && n == 0)) {
+        deg = (float)n;
+    } else if (unit == "rad") {
+        deg = (float)(n * 180.0 / kPi);
+    } else if (unit == "turn") {
+        deg = (float)(n * 360.0);
+    } else if (unit == "grad") {
+        deg = (float)(n * 0.9);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_factor(const std::string& raw, float& out) {
+    std::string t = trim(raw);
+    char* end = nullptr;
+    double n = std::strtod(t.c_str(), &end);
+    if (end == t.c_str()) return false;
+    if (*end == '%') {
+        n /= 100.0;
+    } else if (*end != '\0') {
+        return false;
+    }
+    out = (float)n;
+    return true;
+}
+
+void parse_transform(const std::string& v, const LengthContext& ctx, Transform& out) {
+    out = Transform{};
+    size_t i = 0;
+    while (i < v.size()) {
+        size_t open = v.find('(', i);
+        if (open == std::string::npos) break;
+        std::string name = trim(v.substr(i, open - i));
+        size_t close = matching_paren(v, open);
+        if (close == std::string::npos) break;
+        std::vector<std::string> args = split_top_level(v.substr(open + 1, close - open - 1), ',');
+        i = close + 1;
+
+        auto add_length = [&](size_t k, Length& into) {
+            Length l;
+            if (k >= args.size() || !parse_length(args[k], ctx, l, false)) return false;
+            into.px += l.px;
+            into.percent += l.percent;
+            return true;
+        };
+        auto number = [&](size_t k, double& value) {
+            if (k >= args.size()) return false;
+            char* end = nullptr;
+            value = std::strtod(args[k].c_str(), &end);
+            return end != args[k].c_str();
+        };
+        float a = 1, b = 1;
+        if (name == "translate" || name == "translate3d") {
+            if (add_length(0, out.translate_x)) add_length(1, out.translate_y);
+        } else if (name == "translatex") {
+            add_length(0, out.translate_x);
+        } else if (name == "translatey") {
+            add_length(0, out.translate_y);
+        } else if (name == "scale" || name == "scale3d") {
+            if (!args.empty() && parse_factor(args[0], a)) {
+                b = a;
+                if (args.size() > 1) parse_factor(args[1], b);
+                out.scale_x *= a;
+                out.scale_y *= b;
+            }
+        } else if (name == "scalex") {
+            if (!args.empty() && parse_factor(args[0], a)) out.scale_x *= a;
+        } else if (name == "scaley") {
+            if (!args.empty() && parse_factor(args[0], a)) out.scale_y *= a;
+        } else if (name == "rotate" || name == "rotatez") {
+            if (!args.empty() && parse_angle(args[0], a)) out.rotate_deg += a;
+        } else if (name == "rotate3d") {
+            double z = 0;
+            if (args.size() == 4 && number(2, z) && z != 0 && parse_angle(args[3], a)) out.rotate_deg += z < 0 ? -a : a;
+        } else if ((name == "matrix" && args.size() == 6) || (name == "matrix3d" && args.size() == 16)) {
+            bool flat = name == "matrix";
+            double m[16] = {};
+            bool ok = true;
+            for (size_t k = 0; k < args.size(); k++) ok = ok && number(k, m[k]);
+            if (!ok) continue;
+            double tx = flat ? m[4] : m[12], ty = flat ? m[5] : m[13];
+            double c = flat ? m[2] : m[4], d = flat ? m[3] : m[5];
+            out.translate_x.px += (float)tx;
+            out.translate_y.px += (float)ty;
+            out.scale_x *= (float)std::hypot(m[0], m[1]);
+            out.scale_y *= (float)std::hypot(c, d);
+            out.rotate_deg += (float)(std::atan2(m[1], m[0]) * 180.0 / kPi);
+        }
+    }
+    out.none = out.scale_x == 1 && out.scale_y == 1 && out.rotate_deg == 0 && out.translate_x.px == 0 &&
+               out.translate_x.percent == 0 && out.translate_y.px == 0 && out.translate_y.percent == 0;
+}
+
+bool cursor_keyword(const std::string& v, Cursor& out) {
+    static const std::pair<const char*, Cursor> names[] = {
+        {"auto", Cursor::Auto}, {"default", Cursor::Default}, {"none", Cursor::None},
+        {"pointer", Cursor::Pointer}, {"hand", Cursor::Pointer}, {"text", Cursor::Text},
+        {"vertical-text", Cursor::VerticalText}, {"wait", Cursor::Wait}, {"progress", Cursor::Progress},
+        {"help", Cursor::Help}, {"context-menu", Cursor::ContextMenu}, {"crosshair", Cursor::Crosshair},
+        {"cell", Cursor::Cell}, {"move", Cursor::Move}, {"all-scroll", Cursor::AllScroll},
+        {"not-allowed", Cursor::NotAllowed}, {"no-drop", Cursor::NotAllowed}, {"grab", Cursor::Grab},
+        {"-webkit-grab", Cursor::Grab}, {"grabbing", Cursor::Grabbing}, {"-webkit-grabbing", Cursor::Grabbing},
+        {"copy", Cursor::Copy}, {"alias", Cursor::Alias}, {"e-resize", Cursor::ResizeEW},
+        {"w-resize", Cursor::ResizeEW}, {"ew-resize", Cursor::ResizeEW}, {"col-resize", Cursor::ResizeEW},
+        {"n-resize", Cursor::ResizeNS}, {"s-resize", Cursor::ResizeNS}, {"ns-resize", Cursor::ResizeNS},
+        {"row-resize", Cursor::ResizeNS}, {"ne-resize", Cursor::ResizeNESW}, {"sw-resize", Cursor::ResizeNESW},
+        {"nesw-resize", Cursor::ResizeNESW}, {"nw-resize", Cursor::ResizeNWSE}, {"se-resize", Cursor::ResizeNWSE},
+        {"nwse-resize", Cursor::ResizeNWSE}, {"zoom-in", Cursor::ZoomIn}, {"-webkit-zoom-in", Cursor::ZoomIn},
+        {"zoom-out", Cursor::ZoomOut}, {"-webkit-zoom-out", Cursor::ZoomOut},
+    };
+    for (const auto& n : names) {
+        if (v == n.first) {
+            out = n.second;
+            return true;
+        }
+    }
+    return false;
+}
+
+// cursor: url(a.cur) 4 12, url(b.png), pointer
+void parse_cursor(const std::string& raw, ComputedStyle& s) {
+    s.cursor = Cursor::Auto;
+    s.cursor_url.clear();
+    s.cursor_hot_x = s.cursor_hot_y = 0;
+    for (const std::string& part : split_top_level(raw, ',')) {
+        std::string lower = to_lower(part);
+        if (starts_with(lower, "url(") || lower.find("image-set(") != std::string::npos) {
+            if (!s.cursor_url.empty()) continue;
+            s.cursor_url = first_url(part);
+            size_t close = matching_paren(part, part.find('('));
+            if (close == std::string::npos) continue;
+            std::vector<std::string> hot = split_top_level(part.substr(close + 1), ' ');
+            if (hot.size() >= 2) {
+                s.cursor_hot_x = std::atoi(hot[0].c_str());
+                s.cursor_hot_y = std::atoi(hot[1].c_str());
+            }
+        } else if (cursor_keyword(trim(lower), s.cursor)) {
+            return;
+        }
+    }
+}
+
+void parse_background_repeat(const std::string& v, BackgroundImage& bg) {
+    std::vector<std::string> t = split_top_level(v.substr(0, v.find(',')), ' ');
+    if (t.empty()) return;
+    if (t[0] == "repeat-x") {
+        bg.repeat_x = true;
+        bg.repeat_y = false;
+    } else if (t[0] == "repeat-y") {
+        bg.repeat_x = false;
+        bg.repeat_y = true;
+    } else {
+        bg.repeat_x = t[0] != "no-repeat";
+        bg.repeat_y = (t.size() > 1 ? t[1] : t[0]) != "no-repeat";
+    }
+}
+
+void parse_background_size(const std::string& v, const LengthContext& ctx, BackgroundImage& bg) {
+    std::string first = trim(v.substr(0, v.find(',')));
+    bg.size = BackgroundSize::Auto;
+    bg.size_w = bg.size_h = auto_length();
+    if (first == "cover" || first == "contain") {
+        bg.size = first == "cover" ? BackgroundSize::Cover : BackgroundSize::Contain;
+        return;
+    }
+    std::vector<std::string> t = split_top_level(first, ' ');
+    Length w = auto_length(), h = auto_length();
+    if (t.empty() || !parse_length(t[0], ctx, w, true)) return;
+    if (t.size() > 1 && !parse_length(t[1], ctx, h, true)) return;
+    if (w.is_auto() && h.is_auto()) return;
+    bg.size = BackgroundSize::Explicit;
+    bg.size_w = w;
+    bg.size_h = h;
+}
+
+void parse_background_position(const std::string& v, const LengthContext& ctx, BackgroundImage& bg) {
+    // axis: 0 = horizontal keyword, 1 = vertical keyword, 2 = either (center or a length)
+    std::vector<std::pair<Length, int>> values;
+    for (const std::string& token : split_top_level(v.substr(0, v.find(',')), ' ')) {
+        Length l;
+        int axis = 2;
+        if (token == "left" || token == "right") {
+            axis = 0;
+            l.percent = token == "left" ? 0 : 100;
+        } else if (token == "top" || token == "bottom") {
+            axis = 1;
+            l.percent = token == "top" ? 0 : 100;
+        } else if (token == "center") {
+            l.percent = 50;
+        } else if (!parse_length(token, ctx, l, false)) {
+            return;
+        }
+        values.push_back({l, axis});
+        if (values.size() == 2) break;
+    }
+    if (values.empty()) return;
+    Length x, y;
+    x.percent = y.percent = 50;
+    if (values.size() == 1) {
+        (values[0].second == 1 ? y : x) = values[0].first;
+    } else {
+        bool swap = values[0].second == 1 || values[1].second == 0;
+        x = values[swap ? 1 : 0].first;
+        y = values[swap ? 0 : 1].first;
+    }
+    bg.position_x = x;
+    bg.position_y = y;
+}
+
+void set_motion(const std::string& prop, const std::string& value, ComputedStyle& s) {
+    auto spec = std::make_shared<MotionSpec>(s.motion ? *s.motion : MotionSpec{});
+    std::string* field = nullptr;
+    if (prop == "animation-name") field = &spec->animation_name;
+    if (prop == "animation-duration") field = &spec->animation_duration;
+    if (prop == "animation-timing-function") field = &spec->animation_timing;
+    if (prop == "animation-delay") field = &spec->animation_delay;
+    if (prop == "animation-iteration-count") field = &spec->animation_iterations;
+    if (prop == "animation-direction") field = &spec->animation_direction;
+    if (prop == "animation-fill-mode") field = &spec->animation_fill;
+    if (prop == "animation-play-state") field = &spec->animation_play_state;
+    if (prop == "transition-property") field = &spec->transition_property;
+    if (prop == "transition-duration") field = &spec->transition_duration;
+    if (prop == "transition-timing-function") field = &spec->transition_timing;
+    if (prop == "transition-delay") field = &spec->transition_delay;
+    if (!field) return;
+    *field = value;
+    s.motion = spec;
+}
+
 const Stylesheet& user_agent_sheet() {
     static const Stylesheet sheet = parse_stylesheet(kUserAgentCss);
     return sheet;
@@ -1328,8 +1732,9 @@ const Stylesheet& user_agent_sheet() {
 
 class StyleEngine {
 public:
-    StyleEngine(const std::vector<Stylesheet>& sheets, int vw, int vh) : vw_(vw), vh_(vh) {
-        int order = 0;
+    StyleEngine(int vw, int vh) : vw_(vw), vh_(vh) {}
+
+    StyleEngine(const std::vector<Stylesheet>& sheets, int vw, int vh) : vw_(vw), vh_(vh) {        int order = 0;
         add_sheet(user_agent_sheet(), 0, order);
         for (const Stylesheet& sheet : sheets) add_sheet(sheet, 2, order);
     }
@@ -1338,6 +1743,34 @@ public:
         if (!document) return;
         ComputedStyle initial;
         for (const auto& child : document->children) visit(child.get(), initial, out);
+    }
+
+    // Declarations on top of an existing style (keyframes), in the same order compute() uses.
+    void apply_extra(const std::vector<Declaration>& decls, ComputedStyle& s, const ComputedStyle& parent,
+                     int root_font_px) {
+        root_font_px_ = std::max(1, root_font_px);
+        std::unordered_map<std::string, std::string> winners;
+        for (const Declaration& d : decls) {
+            if (starts_with(d.property, "--")) continue;
+            std::string value = d.value;
+            if (value.find("var(") != std::string::npos) {
+                std::string substituted;
+                if (!substitute_vars(value, s.variables.get(), substituted, 0)) continue;
+                value = substituted;
+            }
+            expand(d.property, value, winners);
+        }
+        for (const char* prop : {"font-size", "font-weight", "font-style", "font-family", "color"}) {
+            auto it = winners.find(prop);
+            if (it == winners.end()) continue;
+            apply(prop, it->second, s, parent);
+            winners.erase(it);
+        }
+        for (const auto& kv : winners) apply(kv.first, kv.second, s, parent);
+        for (int i = 0; i < 4; i++) {
+            s.border_width[i] = s.border_none[i] ? 0 : s.border_width_raw[i];
+            if (!s.border_color_set[i]) s.border_color[i] = s.color;
+        }
     }
 
 private:
@@ -1425,6 +1858,10 @@ private:
         s.text_transform = p.text_transform;
         s.list_style = p.list_style;
         s.variables = p.variables;
+        s.cursor = p.cursor;
+        s.cursor_url = p.cursor_url;
+        s.cursor_hot_x = p.cursor_hot_x;
+        s.cursor_hot_y = p.cursor_hot_y;
         return s;
     }
 
@@ -1684,8 +2121,33 @@ private:
                 s.overflow_hidden = true;
             }
         } else if (prop == "opacity") {
-            double n = std::strtod(v.c_str(), nullptr);
-            s.opacity_zero = n <= 0.0;
+            char* end = nullptr;
+            double n = std::strtod(v.c_str(), &end);
+            if (end != v.c_str()) {
+                if (*end == '%') n /= 100.0;
+                s.opacity = (float)std::clamp(n, 0.0, 1.0);
+                s.opacity_zero = s.opacity <= 0.0f;
+            }
+        } else if (prop == "transform") {
+            parse_transform(v, ctx, s.transform);
+        } else if (prop == "cursor") {
+            parse_cursor(trim(raw), s);
+        } else if (prop == "background-image") {
+            s.background_image.url = v == "none" ? "" : first_url(trim(raw));
+        } else if (prop == "background-repeat") {
+            parse_background_repeat(v, s.background_image);
+        } else if (prop == "background-size") {
+            parse_background_size(v, ctx, s.background_image);
+        } else if (prop == "background-position") {
+            parse_background_position(v, ctx, s.background_image);
+        } else if (prop == "object-fit") {
+            if (v == "fill") s.object_fit = ObjectFit::Fill;
+            if (v == "contain") s.object_fit = ObjectFit::Contain;
+            if (v == "cover") s.object_fit = ObjectFit::Cover;
+            if (v == "none") s.object_fit = ObjectFit::None;
+            if (v == "scale-down") s.object_fit = ObjectFit::ScaleDown;
+        } else if (starts_with(prop, "animation-") || starts_with(prop, "transition-")) {
+            set_motion(prop, trim(raw), s);
         } else if (prop == "text-indent") {
             Length l;
             s.indent_hidden = parse_length(v, ctx, l, false) && l.is_fixed() && l.px <= -999;
@@ -1706,7 +2168,7 @@ private:
             s.display = DisplayKind::None;
         }
         if (s.overflow_hidden && (fixed_h == 0 || s.max_height_zero)) s.display = DisplayKind::None;
-        if (s.opacity_zero || s.indent_hidden) s.visible = false;
+        if (s.indent_hidden) s.visible = false;  // opacity is painted as transparency now
         if (s.masked) s.has_background = false;
 
         bool block_level = s.display == DisplayKind::Block || s.display == DisplayKind::ListItem;
@@ -1750,6 +2212,13 @@ StyleMap compute_styles(const Node* document, const std::vector<Stylesheet>& aut
     engine.run(document, styles);
     return styles;
 }
+
+void apply_declarations(const std::vector<Declaration>& declarations, const ComputedStyle& parent,
+                        int viewport_width, int viewport_height, int root_font_px, ComputedStyle& s) {
+    StyleEngine engine(viewport_width, viewport_height);
+    engine.apply_extra(declarations, s, parent, root_font_px);
+}
+
 
 bool element_matches(const Node* element, const std::vector<Selector>& selectors) {
     if (!element || element->type != NodeType::Element) return false;

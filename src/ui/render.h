@@ -3,6 +3,8 @@
 
 #include "layout/layout.h"
 
+class ImageStore;
+
 class Renderer : public FontMetrics {
 public:
 	Renderer();
@@ -22,6 +24,10 @@ public:
     void end_frame();
     void set_title(const std::string& title);
     void window_size(int& width, int& height) const;
+
+    void set_images(ImageStore* images);
+    void set_cursor(Cursor cursor, int custom_image = -1, int hot_x = 0, int hot_y = 0);
+    void set_window_icon(int image);
 
 private:
 	struct Impl;

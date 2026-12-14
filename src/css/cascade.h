@@ -38,6 +38,43 @@ inline Length auto_length() {
 
 using CssVariables = std::map<std::string, std::string>;
 
+enum class Cursor {
+    Auto, Default, None, Pointer, Text, VerticalText, Wait, Progress, Help, ContextMenu,
+    Crosshair, Cell, Move, AllScroll, NotAllowed, Grab, Grabbing, Copy, Alias,
+    ResizeEW, ResizeNS, ResizeNESW, ResizeNWSE, ZoomIn, ZoomOut
+};
+
+struct Transform
+{
+    bool none = true;
+    Length translate_x;
+    Length translate_y;
+    float scale_x = 1;
+    float scale_y = 1;
+    float rotate_deg = 0;
+};
+
+enum class BackgroundSize { Auto, Cover, Contain, Explicit };
+
+struct BackgroundImage {
+    std::string url;  
+    bool repeat_x = true;
+    bool repeat_y = true;
+    BackgroundSize size = BackgroundSize::Auto;
+    Length size_w = auto_length();
+    Length size_h = auto_length();
+    Length position_x;  
+    Length position_y;
+};
+
+enum class ObjectFit { Fill, Contain, Cover, None, ScaleDown };
+
+struct MotionSpec {
+    std::string animation_name, animation_duration, animation_timing, animation_delay,
+        animation_iterations, animation_direction, animation_fill, animation_play_state;
+    std::string transition_property, transition_duration, transition_timing, transition_delay;
+};
+
 struct ComputedStyle {
     DisplayKind display = DisplayKind::Inline;
     bool visible = true;
@@ -88,6 +125,16 @@ struct ComputedStyle {
     bool opacity_zero = false;
     bool indent_hidden = false;
 
+    float opacity = 1;
+    Transform transform;
+    Cursor cursor = Cursor::Auto;
+    std::string cursor_url;
+    int cursor_hot_x = 0;
+    int cursor_hot_y = 0;
+    BackgroundImage background_image;
+    ObjectFit object_fit = ObjectFit::Fill;
+    std::shared_ptr<const MotionSpec> motion;
+
     std::shared_ptr<const CssVariables> variables;
 };
 
@@ -96,6 +143,8 @@ using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 StyleMap compute_styles(const Node* document, const std::vector<Stylesheet>& author_sheets,
                         int viewport_width, int viewport_height);
 
+void apply_declarations(const std::vector<Declaration>& declarations, const ComputedStyle& parent,
+                        int viewport_width, int viewport_height, int root_font_px, ComputedStyle& s);
 
 bool element_matches(const Node* element, const std::vector<Selector>& selectors);
 void select_elements(const Node* root, const std::vector<Selector>& selectors, bool first_only,

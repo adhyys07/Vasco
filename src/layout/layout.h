@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "css/cascade.h"
@@ -29,11 +30,23 @@ struct TextRun {
     uint32_t background = 0xFFFFFF;
     std::string href;
     const Node* node = nullptr;
+    uint8_t alpha = 255;
+    float angle = 0;
+    float scale_x = 1;
+    float scale_y = 1;
+
 };
 
 struct RectCmd {
     int x = 0, y = 0, w = 0, h = 0;
     uint32_t color = 0x000000;
+    uint8_t alpha = 255;
+    float angle = 0;
+    const Node* node = nullptr;
+    int image = -1;
+    int tile_x = 0, tile_y = 0, tile_w = 0, tile_h = 0;
+    bool repeat_x = false;
+    bool repeat_y = false;
 };
 
 struct Rect {
@@ -66,5 +79,21 @@ public:
 
 constexpr int kBaseFontPx = 16;
 
+struct ImageRef {
+    int id = -1;
+    bool ready = false;
+    bool failed = false;
+    int width = 0;
+    int height = 0;
+};
+
+struct NodeImages {
+    ImageRef content;
+    ImageRef background;
+};
+
+using ImageMap = std::unordered_map<const Node*, NodeImages>;
+
 DisplayList layout_document(const Node* document, const StyleMap& styles, int viewport_width,
-                            FontMetrics& metrics, const Node* focused = nullptr);
+                            FontMetrics& metrics, const Node* focused = nullptr,
+                            const ImageMap* images = nullptr);

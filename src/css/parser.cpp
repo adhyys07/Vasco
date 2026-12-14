@@ -543,6 +543,39 @@ bool parse_selector(const std::string& text, Selector& out) {
     return true;
 }
 
+void parse_keyframes(const std::string& prelude, const std::string& s, size_t begin, size_t end,
+                     Stylesheet& out) {
+    KeyframesRule rule;
+    rule.name = unquote(trim(prelude));
+    if (rule.name.empty()) return;
+    size_t i = begin;
+    while (i < end) {
+        while (i < end && (is_space(s[i]) || s[i] == ';' || s[i] == '}')) i++;
+        if (i >= end) break;
+        size_t stop = prelude_end(s, i, end);
+        if (stop >= end || s[stop] != '{') break;
+        std::string selector = to_lower(trim(s.substr(i, stop - i)));
+        size_t close = block_end(s, stop, end);
+        size_t inner_end = std::min(close, end);
+
+        Keyframe frame;
+        for (const std::string& piece : split_commas(selector)) {
+            if (piece == "from") {
+                frame.offsets.push_back(0.0f);
+            } else if (piece == "to") {
+                frame.offsets.push_back(1.0f);
+            } else if (!piece.empty() && piece.back() == '%') {
+                float v = std::strtof(piece.c_str(), nullptr) / 100.0f;
+                if (v >= 0.0f && v <= 1.0f) frame.offsets.push_back(v);
+            }
+        }
+        frame.declarations = parse_declarations(s.substr(stop + 1, inner_end - stop - 1));
+        if (!frame.offsets.empty() && !frame.declarations.empty()) rule.frames.push_back(std::move(frame));
+        i = close + 1;
+    }
+    if (!rule.frames.empty()) out.keyframes.push_back(std::move(rule));
+}
+
 void parse_rules(const std::string& s, size_t begin, size_t end,
                  const std::vector<std::string>& media, Stylesheet& out, int depth) {
     size_t i = begin;
@@ -581,6 +614,9 @@ void parse_rules(const std::string& s, size_t begin, size_t end,
                 } else if (name == "@supports" || name == "@layer" || name == "@document" ||
                            name == "@-moz-document" || name == "@scope") {
                     parse_rules(s, inner_begin, inner_end, media, out, depth + 1);
+                } else if (name == "@keyframes" || name == "@-webkit-keyframes" ||
+                           name == "@-moz-keyframes" || name == "@-o-keyframes") {
+                    parse_keyframes(prelude.substr(name_end), s, inner_begin, inner_end, out);
                 }
             }
         } else {

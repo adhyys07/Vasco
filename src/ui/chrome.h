@@ -20,6 +20,12 @@ public:
 
     ChromeAction click(int x, int y, FontMetrics& metrics);
     bool hover(int x, int y);
+    int cursor_at(int x, int y) const {
+        Part part = hit(x, y);
+        if (part == Part::Field) return 1;
+        if (part == Part::None || (part == Part::Back && !can_go_back_)) return 0;
+        return 2;
+    }
     ChromeAction key_down(int key, bool ctrl);
     void text_input(const std::string& utf8);
 

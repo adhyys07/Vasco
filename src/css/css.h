@@ -62,6 +62,16 @@ struct StyleRule {
     std::vector<std::string> media;
 };
 
+struct Keyframe {
+    std::vector<float> offsets;
+    std::vector<Declaration> declarations;
+};
+
+struct KeyframesRule {
+    std::string name;
+    std::vector<Keyframe> frames;
+};
+
 struct CssImport {
     std::string url;
     std::string media;
@@ -70,6 +80,7 @@ struct CssImport {
 struct Stylesheet {
     std::vector<StyleRule> rules;
     std::vector<CssImport> imports;
+    std::vector<KeyframesRule> keyframes;
 };
 
 Stylesheet parse_stylesheet(const std::string& css);

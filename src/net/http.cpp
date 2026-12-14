@@ -20,6 +20,7 @@
 #include <string>
 
 #include <ctime>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -75,13 +76,10 @@ struct Connection {
 
 bool init_sockets(std::string& err) {
 #ifdef _WIN32
-    static bool tried = false;
-    static bool ok = false;
-    if (!tried) {
+    static const bool ok = [] {
         WSADATA data;
-        ok = WSAStartup(MAKEWORD(2, 2), &data) == 0;
-        tried = true;
-    }
+        return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
     if (!ok) err = "WSAStartup failed";
     return ok;
 #else
@@ -109,23 +107,21 @@ void load_windows_roots(SSL_CTX* ctx) {
 #endif
 
 SSL_CTX* tls_context(std::string& err) {
-    static SSL_CTX* ctx = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        ctx = SSL_CTX_new(TLS_client_method());
-        if (ctx) {
-            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    static SSL_CTX* const ctx = [] {
+        SSL_CTX* c = SSL_CTX_new(TLS_client_method());
+        if (c) {
+            SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+            SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr);
 #ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
-            SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+            SSL_CTX_set_options(c, SSL_OP_IGNORE_UNEXPECTED_EOF);
 #endif
-            SSL_CTX_set_default_verify_paths(ctx);
+            SSL_CTX_set_default_verify_paths(c);
 #ifdef _WIN32
-            load_windows_roots(ctx);
+            load_windows_roots(c);
 #endif
         }
-    }
+        return c;
+    }();
     if (!ctx) err = "could not set up secure connections";
     return ctx;
 }
@@ -328,6 +324,11 @@ std::vector<Cookie>& cookie_jar() {
     return jar;
 }
 
+std::mutex& cookie_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 bool domain_matches(const std::string& host, const std::string& domain) {
     if (host == domain) return true;
     if (host.size() <= domain.size()) return false;
@@ -360,6 +361,7 @@ bool date_in_past(const std::string& date) {
 }
 
 void store_cookie(const Url& url, const std::string& header) {
+    std::lock_guard<std::mutex> lock(cookie_mutex());
     size_t semi = header.find(';');
     std::string pair = header.substr(0, semi);
     size_t eq = pair.find('=');
@@ -421,6 +423,7 @@ void store_cookie(const Url& url, const std::string& header) {
 }
 
 std::string cookie_header(const Url& url) {
+    std::lock_guard<std::mutex> lock(cookie_mutex());
     std::string path = url.path.substr(0, url.path.find('?'));
     std::string out;
     for (const Cookie& cookie : cookie_jar()) {

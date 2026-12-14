@@ -20,12 +20,14 @@ add_executable(minibrowser
 
   src/css/parser.cpp
   src/css/cascade.cpp
+  src/css/animation.cpp
 
   src/layout/style.cpp
   src/layout/layout.cpp
 
   src/ui/render.cpp
   src/ui/chrome.cpp
+  src/ui/images.cpp
 
   src/js/js.cpp
   src/js/prelude.cpp
@@ -100,3 +102,21 @@ endif()
 
 find_package(ZLIB REQUIRED)
 target_link_libraries(minibrowser PRIVATE ZLIB::ZLIB)
+if(PkgConfig_FOUND)
+  pkg_check_modules(IMGPC QUIET SDL2_image)
+endif()
+if(IMGPC_FOUND)
+  message(STATUS "SDL2_image ${IMGPC_VERSION} (pkg-config)")
+  target_include_directories(minibrowser PRIVATE ${IMGPC_INCLUDE_DIRS})
+  target_link_directories(minibrowser PRIVATE ${IMGPC_LIBRARY_DIRS})
+  target_link_libraries(minibrowser PRIVATE ${IMGPC_LIBRARIES})
+else()
+  find_library(SDL2_IMAGE_LIBRARY NAMES SDL2_image SDL2_image-2.0 REQUIRED)
+  find_path(SDL2_IMAGE_INCLUDE_DIR NAMES SDL_image.h PATH_SUFFIXES SDL2 REQUIRED)
+  target_include_directories(minibrowser PRIVATE ${SDL2_IMAGE_INCLUDE_DIR})
+  target_link_libraries(minibrowser PRIVATE ${SDL2_IMAGE_LIBRARY})
+endif()
+
+# Image downloads run on worker threads.
+find_package(Threads REQUIRED)
+target_link_libraries(minibrowser PRIVATE Threads::Threads)

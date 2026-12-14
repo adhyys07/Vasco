@@ -7,9 +7,13 @@
 struct HttpResponse {
 	int status = 0;
 	std::map<std::string, std::string> headers; 
+    std::vector<std::string> set_cookie;
     std::string body;
 };
 
 bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& err,
               int max_redirects = 5);
  
+bool http_post(const Url& url, const std::string& body, const std::string& content_type,
+               const Url& referer, HttpResponse& out, Url& final_url, std::string& err,
+               int max_redirects = 5);

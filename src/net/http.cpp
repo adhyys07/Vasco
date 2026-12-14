@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <string>
 
+#include <ctime>
+#include <vector>
+
 namespace {
 
 const char* kBuiltInPage = R"HTML(<!DOCTYPE html>
@@ -289,7 +292,10 @@ bool parse_response(const std::string& raw, HttpResponse& out, std::string& err)
         std::string line = head.substr(pos, end - pos);
         size_t colon = line.find(':');
         if (colon != std::string::npos) {
-            out.headers[to_lower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+            std::string key = to_lower(trim(line.substr(0, colon)));
+            std::string value = trim(line.substr(colon + 1));
+            if (key == "set-cookie") out.set_cookies.push_back(value);
+            out.headers[key] = value;
         }
         pos = end + 1;
     }
@@ -308,7 +314,130 @@ bool parse_response(const std::string& raw, HttpResponse& out, std::string& err)
     return true;
 }
 
-bool fetch_once(const Url& url, HttpResponse& out, std::string& err) {
+struct Cookie {
+    std::string name;
+    std::string value;
+    std::string domain;
+    std::string path;
+    bool secure = false;
+    bool http_only = true;
+};
+
+std::vector<Cookie>& cookie_jar() {
+    static std::vector<Cookie> jar;
+    return jar;
+}
+
+bool domain_matches(const std::string& host, const std::string& domain) {
+    if (host == domain) return true;
+    if (host.size() <= domain.size()) return false;
+    return host.compare(host.size() - domain.size(), domain.size(), domain) == 0 &&
+           host[host.size() - domain.size() - 1] == '.';
+}
+
+bool path_matches(const std::string& path, const std::string& cookie_path) {
+    if (path.compare(0, cookie_path.size(), cookie_path) != 0) return false;
+    return path.size() == cookie_path.size() || cookie_path.back() == '/' ||
+           path[cookie_path.size()] == '/';
+}
+
+bool domain_matches(const std::string& host, const std::string& domain) {
+    if (host == domain) return true;
+    if (host.size() <= domain.size()) return false;
+    return host.compare(host.size() - domain.size(), domain.size(), domain) == 0 &&
+           host[host.size() - domain.size() - 1] == '.';
+}
+
+bool path_matches(const std::string& path, const std::string& cookie_path) {
+    if (path.compare(0, cookie_path.size(), cookie_path) != 0) return false;
+    return path.size() == cookie_path.size() || cookie_path.back() == '/' ||
+           path[cookie_path.size()] == '/';
+}
+
+void store_cookies(const Url& url, const std::string& header) {
+    size_t semi = header.find(';');
+    std::string pair = header.substr(0, semi);
+    size_t eq = pair.find('=');
+    if (eq == std::string::npos) return;
+
+    Cookie cookie;
+    cookie.name = trim(pair.substr(0, eq));
+    cookie.value = trim(pair.substr(eq + 1));
+    if (cookie.name.empty()) return;
+    cookie.domain = url.host;
+    std::string request_path = url.path.substr(0, url.path.find('?'));
+    size_t last_slash = request_path.rfind('/');
+    cookie.path = (last_slash == std::string::npos || last_slash == 0)
+                      ? "/"
+                      : request_path.substr(0, last_slash);
+
+    bool has_max_age = false;
+    bool max_age_expired = false;
+    bool expires_passed = false;
+    size_t pos = semi;
+    while (pos != std::string::npos) {
+        size_t next = header.find(';', pos + 1);
+        std::string attr = trim(header.substr(
+            pos + 1, next == std::string::npos ? std::string::npos : next - pos - 1));
+        pos = next;
+
+        size_t attr_eq = attr.find('=');
+        std::string key = to_lower(trim(attr.substr(0, attr_eq)));
+        std::string value = attr_eq == std::string::npos ? "" : trim(attr.substr(attr_eq + 1));
+        if (key == "domain" && !value.empty()) {
+            if (value[0] == '.') value.erase(0, 1);
+            value = to_lower(value);
+            if (!domain_matches(url.host, value)) return;
+            cookie.domain = value;
+            cookie.host_only = false;
+        } else if (key == "path" && !value.empty() && value[0] == '/') {
+            cookie.path = value;
+        } else if (key == "max-age") {
+            has_max_age = true;
+            max_age_expired = std::atoi(value.c_str()) <= 0;
+        } else if (key == "expires") {
+            expires_passed = date_in_past(value);
+        } else if (key == "secure") {
+            cookie.secure = true;
+        }
+    }
+
+    std::vector<Cookie>& jar = cookie_jar();
+    for (size_t i = 0; i < jar.size();) {
+        if (jar[i].name == cookie.name && jar[i].domain == cookie.domain &&
+            jar[i].path == cookie.path) {
+            jar.erase(jar.begin() + i);
+        } else {
+            i++;
+        }
+    }
+    bool expired = has_max_age ? max_age_expired : expires_passed;
+    if (!expired) jar.push_back(cookie);
+}
+
+std::string cookie_header(const Url& url) {
+    std::string path = url.path.substr(0, url.path.find('?'));
+    std::string out;
+    for (const Cookie& cookie : cookie_jar()) {
+        bool host_ok = cookie.host_only ? url.host == cookie.domain
+                                        : domain_matches(url.host, cookie.domain);
+        if (!host_ok || !path_matches(path, cookie.path)) continue;
+        if (cookie.secure && url.scheme != "https") continue;
+        if (!out.empty()) out += "; ";
+        out += cookie.name + "=" + cookie.value;
+    }
+    return out;
+}
+
+std::string origin_of(const Url& url) {
+    std::string origin = url.scheme + "://" + url.host;
+    if (url.port != (url.scheme == "https" ? 443 : 80)) origin += ":" + std::to_string(url.port);
+    return origin;
+}
+
+bool fetch_once(const std::string& method, const Url& url, const std::string& body,
+                const std::string& content_type, const Url* referer, HttpResponse& out,
+                std::string& err) {
     if (!init_sockets(err)) return false;
 
     Connection conn;
@@ -321,13 +450,23 @@ bool fetch_once(const Url& url, HttpResponse& out, std::string& err) {
 
     std::string host = url.host;
     if (url.port != (secure ? 443 : 80)) host += ":" + std::to_string(url.port);
-    std::string request = "GET " + url.path + " HTTP/1.1\r\n"
+    std::string request = method + " " + url.path + " HTTP/1.1\r\n"
                           "Host: " + host + "\r\n"
                           "User-Agent: minibrowser/0.1\r\n"
                           "Accept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
-                          "Accept-Encoding: identity\r\n"
-                          "Connection: close\r\n"
-                          "\r\n";
+                          "Accept-Encoding: identity\r\n";
+    std::string cookies = cookie_header(url);
+    if (!cookies.empty()) request += "Cookie: " + cookies + "\r\n";
+    if (referer && referer->scheme != "about") {
+        request += "Referer: " + referer->to_string() + "\r\n";
+        if (method == "POST") request += "Origin: " + origin_of(*referer) + "\r\n";
+    }
+    if (method == "POST") {
+        request += "Content-Type: " + content_type + "\r\n";
+        request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    request += "Connection: close\r\n\r\n";
+    request += body;
 
     std::string raw;
     if (!send_all(conn, request) || !receive_all(conn, raw, err)) {
@@ -336,13 +475,14 @@ bool fetch_once(const Url& url, HttpResponse& out, std::string& err) {
     }
 
     out = HttpResponse{};
-    return parse_response(raw, out, err);
+    if (!parse_response(raw, out, err)) return false;
+    for (const std::string& set_cookie : out.set_cookies) store_cookie(url, set_cookie);
+    return true;
 }
 
-}  // namespace
-
-bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& err,
-              int max_redirects) {
+bool http_request(std::string method, const Url& url, std::string body,
+                  const std::string& content_type, const Url* referer, HttpResponse& out,
+                  Url& final_url, std::string& err, int max_redirects) {
     err.clear();
     Url current = url;
 
@@ -361,12 +501,16 @@ bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& er
             return false;
         }
 
-        if (!fetch_once(current, out, err)) return false;
+        if (!fetch_once(method, current, body, content_type, referer, out, err)) return false;
 
         auto location = out.headers.find("location");
         if (out.status >= 300 && out.status < 400 && location != out.headers.end()) {
             Url next;
             if (!resolve_url(current, location->second, next, err)) return false;
+            if (out.status != 307 && out.status != 308) {
+                method = "GET";
+                body.clear();
+            }
             current = next;
             continue;
         }
@@ -375,4 +519,18 @@ bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& er
 
     err = "too many redirects";
     return false;
+}
+
+}
+
+bool http_get(const Url& url, HttpResponse& out, Url& final_url, std::string& err,
+              int max_redirects) {
+    return http_request("GET", url, "", "", nullptr, out, final_url, err, max_redirects);
+}
+
+bool http_post(const Url& url, const std::string& body, const std::string& content_type,
+               const Url& referer, HttpResponse& out, Url& final_url, std::string& err,
+               int max_redirects) {
+    return http_request("POST", url, body, content_type, &referer, out, final_url, err,
+                        max_redirects);
 }

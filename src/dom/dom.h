@@ -44,3 +44,7 @@ struct Node {
 const Node* find_first(const Node* root, const std::string& tag);
 std::string text_content(const Node* node);
 void dump_tree(const Node* node, int depth = 0);
+std::vector<const Node*> select_options(const Node* select);
+const Node* selected_option(const Node* select);
+std::string option_value(const Node* option);
+std::string control_value(const Node* control);

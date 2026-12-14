@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dom/dom.h"
+#include "dom/forms.h"
 #include "dom/html.h"
 #include "layout/layout.h"
 #include "net/http.h"
@@ -53,6 +54,14 @@ std::string collapse_whitespace(const std::string& text) {
     return out;
 }
 
+Node* editable(const Node* node) {
+    return const_cast<Node*>(node);
+}
+
+bool contains(const WidgetBox& box, int x, int y) {
+    return x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
+}
+
 struct Browser {
     Renderer renderer;
     Chrome chrome;
@@ -63,6 +72,7 @@ struct Browser {
     bool has_page = false;
     int scroll = 0;
     bool needs_paint = true;
+    const Node* focused_control = nullptr;
 
     void viewport(int& w, int& h) {
         renderer.window_size(w, h);
@@ -71,14 +81,17 @@ struct Browser {
         if (h < 0) h = 0;
     }
 
-    void load(const Url& url, bool push_history) {
+    void load(const Url& url, bool push_history, const FormSubmission* form = nullptr) {
         chrome.set_url(url.to_string());
         paint();
 
         HttpResponse response;
         Url final_url;
         std::string err;
-        if (http_get(url, response, final_url, err)) {
+        bool ok = form ? http_post(url, form->body, "application/x-www-form-urlencoded", current,
+                                   response, final_url, err)
+                       : http_get(url, response, final_url, err);
+        if (ok) {
             show(response.body, final_url, push_history);
         } else {
             std::printf("load failed: %s\n", err.c_str());
@@ -87,6 +100,10 @@ struct Browser {
     }
 
     void show(const std::string& html, const Url& url, bool push_history) {
+        if (focused_control) {
+            focused_control = nullptr;
+            SDL_StopTextInput();
+        }
         if (push_history && has_page) history.push_back(current);
         current = url;
         has_page = true;
@@ -122,7 +139,7 @@ struct Browser {
     void relayout() {
         int w = 0, h = 0;
         viewport(w, h);
-        display_list = layout_document(document.get(), w, renderer);
+        display_list = layout_document(document.get(), w, renderer, focused_control);
         clamp_scroll();
         needs_paint = true;
     }
@@ -161,8 +178,125 @@ struct Browser {
         needs_paint = true;
     }
 
+    void focus_control(const Node* node) {
+        if (chrome.focused()) chrome.blur();
+        focused_control = node;
+        SDL_StartTextInput();
+        relayout();
+    }
+
+    void blur_control() {
+        if (!focused_control) return;
+        focused_control = nullptr;
+        SDL_StopTextInput();
+        relayout();
+    }
+
+    void focus_next_field() {
+        std::vector<const Node*> fields;
+        for (const WidgetBox& box : display_list.widgets) {
+            if (box.kind == WidgetKind::TextField || box.kind == WidgetKind::TextArea) {
+                fields.push_back(box.node);
+            }
+        }
+        if (fields.empty()) return;
+        size_t next = 0;
+        for (size_t i = 0; i < fields.size(); i++) {
+            if (fields[i] == focused_control) next = (i + 1) % fields.size();
+        }
+        focus_control(fields[next]);
+    }
+
+    void submit(const Node* control) {
+        const Node* form = form_owner(control);
+        if (!form) {
+            std::printf("this field is not inside a form\n");
+            return;
+        }
+        const Node* submitter = is_submit_button(control) ? control : default_button(form);
+        FormSubmission submission;
+        std::string err;
+        if (!build_submission(form, submitter, current, submission, err)) {
+            std::printf("could not submit form: %s\n", err.c_str());
+            return;
+        }
+        std::printf("%s %s\n", submission.post ? "POST" : "GET",
+                    submission.url.to_string().c_str());
+        load(submission.url, true, submission.post ? &submission : nullptr);
+    }
+
+    void activate(const WidgetBox& box) {
+        if (box.kind == WidgetKind::TextField || box.kind == WidgetKind::TextArea) {
+            focus_control(box.node);
+            return;
+        }
+        if (focused_control) {
+            focused_control = nullptr;
+            SDL_StopTextInput();
+        }
+
+        Node* node = editable(box.node);
+        switch (box.kind) {
+            case WidgetKind::Checkbox: toggle_checkbox(node); break;
+            case WidgetKind::Radio: check_radio(node); break;
+            case WidgetKind::Select: select_next_option(node); break;
+            case WidgetKind::Button:
+                if (is_submit_button(node)) {
+                    submit(node);
+                    return;
+                }
+                break;
+            default: break;
+        }
+        relayout();
+    }
+
+    void control_key(SDL_Keycode key, bool ctrl) {
+        Node* node = editable(focused_control);
+        switch (key) {
+            case SDLK_ESCAPE:
+                blur_control();
+                return;
+            case SDLK_TAB:
+                focus_next_field();
+                return;
+            case SDLK_RETURN:
+            case SDLK_KP_ENTER:
+                if (node->tag == "textarea") {
+                    insert_text(node, "\n");
+                    break;
+                }
+                submit(node);
+                return;
+            case SDLK_BACKSPACE:
+                delete_last_char(node);
+                break;
+            case SDLK_v:
+                if (!ctrl) return;
+                if (char* clip = SDL_GetClipboardText()) {
+                    insert_text(node, clip);
+                    SDL_free(clip);
+                }
+                break;
+            default:
+                return;
+        }
+        relayout();
+    }
+
+    void type_text(const char* text) {
+        if (!focused_control) return;
+        insert_text(editable(focused_control), text);
+        relayout();
+    }
+
     void click(int mouse_x, int mouse_y) {
         if (mouse_y < kToolbarHeight) {
+            if (focused_control) {
+                focused_control = nullptr;
+                SDL_StopTextInput();
+                relayout();
+            }
             handle(chrome.click(mouse_x, mouse_y, renderer));
             return;
         }
@@ -172,6 +306,15 @@ struct Browser {
         }
 
         int doc_y = mouse_y - kToolbarHeight + scroll;
+        for (const WidgetBox& box : display_list.widgets) {
+            if (contains(box, mouse_x, doc_y)) {
+                WidgetBox hit = box;
+                activate(hit);
+                return;
+            }
+        }
+        blur_control();
+
         for (const TextRun& run : display_list.texts) {
             if (run.href.empty()) continue;
             if (mouse_x >= run.x && mouse_x < run.x + run.w && doc_y >= run.y &&
@@ -302,6 +445,8 @@ int main(int argc, char* argv[]) {
                     if (browser.chrome.focused()) {
                         browser.chrome.text_input(event.text.text);
                         browser.needs_paint = true;
+                    } else {
+                        browser.type_text(event.text.text);
                     }
                     break;
 
@@ -315,8 +460,13 @@ int main(int argc, char* argv[]) {
                         break;
                     }
                     if ((ctrl && key == SDLK_l) || key == SDLK_F6) {
+                        browser.blur_control();
                         browser.chrome.focus();
                         browser.needs_paint = true;
+                        break;
+                    }
+                    if (browser.focused_control) {
+                        browser.control_key(key, ctrl);
                         break;
                     }
 

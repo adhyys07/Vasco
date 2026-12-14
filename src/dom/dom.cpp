@@ -47,3 +47,65 @@ void dump_tree(const Node* node, int depth) {
  
     for (const auto& child : node->children) dump_tree(child.get(), depth + 1);
 }
+
+namespace {
+    
+std::string collapse_spaces(const std::string& text) {
+    std::string out;
+    bool space = false;
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
+            space = !out.empty();
+        } else {
+            if (space) out += ' '; 
+            out += c;
+            space = false;
+        }
+    }
+    return out;
+}
+
+void collect_options(const Node* node, std::vector<const Node*>& out) {
+    for (const auto& child : node->children) {
+        if (child->type != NodeType::Element) continue;
+        if (child->tag == "option") {
+            out.push_back(child.get());
+        } else if (child->tag == "optgroup") {
+            collect_options(child.get(), out);
+        }
+    }
+}
+
+} 
+
+std::vector<const Node*> select_options(const Node* select) {
+    std::vector<const Node*> out;
+    if (select) collect_options(select, out);
+    return out;
+}
+
+const Node* selected_option(const Node* select) {
+    std::vector<const Node*> options = select_options(select);
+    for (const Node* option : options) {
+        if (option->attrs.count("selected")) return option;
+    }
+    return options.empty() ? nullptr : options.front();
+}
+
+std::string option_value(const Node* option) {
+    if (!option) return "";
+    if (option->attrs.count("value")) return option->attr("value");
+    return collapse_spaces(text_content(option));
+}
+
+std::string control_value(const Node* control) {
+    if (!control) return "";
+    if (control->tag == "select") return option_value(selected_option(control));
+    if (control->tag == "textarea" && !control->attrs.count("value")) {
+        std::string text = text_content(control);
+        if (!text.empty() && text[0] == '\r') text.erase(0, 1);
+        if (!text.empty() && text[0] == '\n') text.erase(0, 1);
+        return text;
+    }
+    return control->attr("value");
+}

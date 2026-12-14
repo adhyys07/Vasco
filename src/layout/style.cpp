@@ -16,7 +16,7 @@ bool is_one_of(const std::string& tag, std::initializer_list<const char*> tags) 
 Style style_for(const std::string& tag) {
     Style s;
 
-    if (is_one_of(tag, {"head", "title", "script", "style", "meta", "link", "base", "template"})) {
+    if (is_one_of(tag, {"head", "title", "script", "style", "meta", "link", "base", "template", "datalist"})) {
         s.hidden = true;
         return s;
     }

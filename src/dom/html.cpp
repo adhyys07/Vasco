@@ -205,14 +205,13 @@ private:
 
         if (closes_paragraph(tag) && current()->tag == "p") stack_.pop_back();
         if (tag == "li" || tag == "dt" || tag == "dd") close_list_item(tag);
+        if ((tag == "option" || tag == "optgroup") && current()->tag == "option") stack_.pop_back();
+        if (tag == "optgroup" && current()->tag == "optgroup") stack_.pop_back();
 
         Node* node = current()->add_child(std::move(element));
         if (self_closing || is_void_element(tag)) return;
 
-        if (tag == "script" || tag == "style") {
-            read_raw_text(node);
-            return;
-        }
+        if (tag == "script" || tag == "style" || tag == "textarea") {
 
         stack_.push_back(node);
 
@@ -248,11 +247,13 @@ private:
     void read_raw_text(Node* node) {
         size_t end = find_ci("</" + node->tag, i_);
         if (end == std::string::npos) end = s_.size();
-        if (end > i_) node->add_child(Node::make_text(s_.substr(i_, end - i_)));
+        std::string raw = s_.substr(i_, end - i_);
+        if (node->tag == "textarea") raw = decode_entities(raw);
+        if (!raw.empty()) node->add_child(Node::make_text(raw));
         i_ = end;
         skip_past('>');
     }
-
+    
     void parse_text() {
         size_t start = i_++;  
         while (i_ < s_.size() && s_[i_] != '<') i_++;

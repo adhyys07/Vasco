@@ -872,6 +872,8 @@ void expand(const std::string& raw_prop, const std::string& value,
 
     if (prop == "margin" || prop == "padding") {
         set_sides(out, prop + "-", "", tokens);
+    } else if (prop == "inset") {
+        set_sides(out, "", "", tokens);
     } else if (prop == "margin-inline" || prop == "padding-inline") {
         std::string base = prop.substr(0, prop.find('-'));
         if (tokens.empty()) return;
@@ -1861,6 +1863,7 @@ private:
         s.center_blocks = p.center_blocks;
         s.text_transform = p.text_transform;
         s.list_style = p.list_style;
+        s.text_hidden = p.text_hidden;
         s.variables = p.variables;
         s.cursor = p.cursor;
         s.cursor_url = p.cursor_url;
@@ -1956,7 +1959,12 @@ private:
     }
 
     void apply(const std::string& prop, const std::string& raw, ComputedStyle& s,
-               const ComputedStyle& parent) {
+            const ComputedStyle& parent) {
+        if (starts_with(prop, "background-") ||
+            (starts_with(prop, "border-") &&
+             (ends_with(prop, "-width") || ends_with(prop, "-style") || ends_with(prop, "-color")))) {
+            s.author_box = true;
+        }
         std::string v = to_lower(trim(raw));
         if (v == "inherit" || ((v == "unset" || v == "revert" || v == "revert-layer") && is_inherited(prop))) {
             copy_property(prop, s, parent);
@@ -2104,11 +2112,32 @@ private:
             if (v == "absolute") s.position = Position::Absolute;
             if (v == "fixed") s.position = Position::Fixed;
             if (v == "sticky") s.position = Position::Sticky;
-        } else if (prop == "left" || prop == "top") {
+        } else if (prop == "left" || prop == "top" || prop == "right" || prop == "bottom") {
             Length l;
-            if (parse_length(v, ctx, l, true) && l.is_fixed()) {
-                (prop == "left" ? s.left_px : s.top_px) = l.resolve(0);
+            if (parse_length(v, ctx, l, true)) {
+                if (prop == "left") s.left_len = l;
+                if (prop == "top") s.top_len = l;
+                if (prop == "right") s.right_len = l;
+                if (prop == "bottom") s.bottom_len = l;
             }
+            if (prop != "bottom" && parse_length(v, ctx, l, true) && l.is_fixed()) {
+                int px = l.resolve(0);
+                if (prop == "left") {
+                    s.left_px = px;
+                    s.has_left = true;
+                } else if (prop == "top") {
+                    s.top_px = px;
+                    s.has_top = true;
+                } else {
+                    s.right_px = px;
+                    s.has_right = true;
+                }
+            }
+        } else if (prop == "z-index") {
+            CalcValue value;
+            CalcParser parser(v, ctx);
+            s.z_index = v != "auto" && parser.parse(value) && value.is_num ? (int)std::lround(value.num) : 0;
+        } else if (prop == "appearance" || prop == "-webkit-appearance" || prop == "-moz-appearance") {            s.appearance_none = v == "none";
         } else if (prop == "mask" || prop == "mask-image" || prop == "-webkit-mask" ||
                    prop == "-webkit-mask-image") {
             s.masked = v != "none";
@@ -2156,6 +2185,7 @@ private:
         } else if (prop == "text-indent") {
             Length l;
             s.indent_hidden = parse_length(v, ctx, l, false) && l.is_fixed() && l.px <= -999;
+            s.text_hidden = s.indent_hidden;
         }
     }
 
@@ -2173,7 +2203,6 @@ private:
             s.display = DisplayKind::None;
         }
         if (s.overflow_hidden && (fixed_h == 0 || s.max_height_zero)) s.display = DisplayKind::None;
-        if (s.indent_hidden) s.visible = false;  // opacity is painted as transparency now
         if (s.masked) s.has_background = false;
 
         if (parent.flex_container || out_of_flow) {

@@ -319,6 +319,8 @@ int fixed_content_height(const ComputedStyle& s, const BoxMetrics& m) {
 
 struct BlockFrame {
     int saved_left = 0, saved_right = 0;
+    int saved_pos_left = 0, saved_pos_right = 0, saved_pos_top = 0;
+    float saved_alpha = 1;
     TextAlign saved_align = TextAlign::Left;
     bool saved_center = false;
     bool boxed = false;
@@ -343,14 +345,18 @@ public:
           depth_(depth),
           left_(left),
           right_(std::max(right, left + 1)),
-          cursor_x_(left) {}
+          cursor_x_(left),
+          pos_left_(left),
+          pos_right_(std::max(right, left + 1)),
+          view_left_(left),
+          view_right_(std::max(right, left + 1)) {}
 
     DisplayList run_document(const Node* document) {
         if (!document) return std::move(dl_);
         pick_canvas(document);
         visit(document, Inline{});
         flush_line();
-        dl_.height = y_ + pending_space_;
+        dl_.height = std::max(y_ + pending_space_, emit_positioned());
         return std::move(dl_);
     }
 
@@ -368,6 +374,14 @@ private:
     std::vector<ListState> lists_;
     int left_, right_;
     int cursor_x_;
+    int pos_left_;
+    int pos_right_;
+    int pos_top_ = 0;
+    int view_left_;
+    int view_right_;
+    float alpha_ = 1;
+    int next_layer_ = 1;
+    std::vector<std::pair<int, LineBox>> positioned_;
     int y_ = 0;
     int pending_space_ = 0;
     bool space_pending_ = false;
@@ -430,11 +444,15 @@ private:
             return;
         }
         if (is_control(tag)) {
-            if (s.visible) layout_control(node, s);
+            if (s.visible) layout_control(node, s, parent);
             return;
         }
         if (tag == "img" || tag == "svg") {
             layout_replaced(node, s, parent);
+            return;
+        }
+        if ((s.position == Position::Absolute || s.position == Position::Fixed) && depth_ < kMaxNesting) {
+            layout_positioned(node, s, parent);
             return;
         }
 
@@ -472,7 +490,7 @@ private:
         in.color = s.color;
         in.underline = s.underline;
         in.pre = s.pre;
-        in.visible = s.visible;
+        in.visible = s.visible && !s.text_hidden;
         in.transform = s.text_transform;
         in.element = node;
         if (node->tag == "a" && node->attrs.count("href")) in.href = node->attr("href");
@@ -499,6 +517,11 @@ private:
         f.saved_right = right_;
         f.saved_align = align_;
         f.saved_center = center_blocks_;
+        f.saved_pos_left = pos_left_;
+        f.saved_pos_right = pos_right_;
+        f.saved_pos_top = pos_top_;
+        f.saved_alpha = alpha_;
+        alpha_ *= std::max(0.0f, s.opacity);
         f.style = &s;
         f.node = node;
         f.rect_mark = dl_.rects.size();
@@ -571,6 +594,11 @@ private:
         cursor_x_ = left_;
         align_ = s.text_align;
         center_blocks_ = s.center_blocks;
+        if (s.position != Position::Static) {
+            pos_left_ = x + m.border[3];
+            pos_right_ = x + box_w - m.border[1];
+            pos_top_ = f.top + m.border[0];
+        }
         return f;
     }
 
@@ -603,6 +631,9 @@ private:
         }
         apply_effects(s, f.x, f.top, f.w, std::max(0, y_ - f.top), dl_.rects, f.rect_mark, dl_.texts,
                       f.text_mark, dl_.widgets, f.widget_mark);
+        int dx = 0, dy = 0;
+        relative_offset(s, f.saved_right - f.saved_left, dx, dy);
+        shift_items(dx, dy, dl_.rects, f.rect_mark, dl_.texts, f.text_mark, dl_.widgets, f.widget_mark);
 
         int inner_right = max_right_;
         max_right_ = f.outer_max_right;
@@ -614,6 +645,10 @@ private:
         right_ = f.saved_right;
         align_ = f.saved_align;
         center_blocks_ = f.saved_center;
+        pos_left_ = f.saved_pos_left;
+        pos_right_ = f.saved_pos_right;
+        pos_top_ = f.saved_pos_top;
+        alpha_ = f.saved_alpha;
         cursor_x_ = left_;
         pending_space_ = std::max(pending_space_, std::max(0, m.margin[2]));
     }
@@ -641,6 +676,8 @@ private:
         child->center_blocks_ = s.center_blocks;
         for (const auto& c : node->children) child->visit(c.get(), in);
         child->flush_line();
+        child->emit_positioned();
+        next_layer_ = std::max(next_layer_, child->next_layer_);
         return child;
     }
 
@@ -691,7 +728,21 @@ private:
             width = used;
         }
 
-        int content_h = child->content_height();
+        LineBox b = wrap_child(node, s, m, *child, width);
+        b.float_right = s.floating && s.float_right;
+        int dx = 0, dy = 0;
+        relative_offset(s, cw, dx, dy);
+        shift_items(dx, dy, b.rects, 0, b.texts, 0, b.widgets, 0);
+
+        b.box.x = cursor_x_ + lead;
+        cursor_x_ = b.box.x + b.box.w;
+        space_pending_ = false;
+        boxes_.push_back(std::move(b));
+    }
+
+    LineBox wrap_child(const Node* node, const ComputedStyle& s, const BoxMetrics& m, LayoutEngine& child,
+                       int width) {
+        int content_h = child.content_height();
         int min_h = fixed_content_height(s, m);
         if (min_h >= 0) content_h = std::max(content_h, min_h);
 
@@ -708,14 +759,14 @@ private:
         b.box.node = node;
         b.box.w = std::max(0, m.margin[3] + box_w + m.margin[1]);
         b.box.h = mt + box_h + mb;
-        b.ascent = child->first_baseline_ >= 0 ? cy + child->first_baseline_ : b.box.h;
+        b.ascent = child.first_baseline_ >= 0 ? cy + child.first_baseline_ : b.box.h;
 
         if (s.has_background && s.visible) {
             b.rects.push_back(make_rect(ox, mt, box_w, box_h, s.background, node));
         }
         RectCmd picture;
         if (background_image_rect(node, s, ox, mt, box_w, box_h, picture)) b.rects.push_back(picture);
-        for (RectCmd r : child->dl_.rects) {
+        for (RectCmd r : child.dl_.rects) {
             r.x += cx;
             r.y += cy;
             r.tile_x += cx;
@@ -723,26 +774,134 @@ private:
             b.rects.push_back(r);
         }
         border_rects(s, m, ox, mt, box_w, box_h, b.rects, node);
-        for (TextRun& t : child->dl_.texts) {
+        for (TextRun& t : child.dl_.texts) {
             t.x += cx;
             t.y += cy;
             b.texts.push_back(std::move(t));
         }
-        for (WidgetBox w : child->dl_.widgets) {
+        for (WidgetBox w : child.dl_.widgets) {
             w.x += cx;
             w.y += cy;
             b.widgets.push_back(w);
         }
         apply_effects(s, ox, mt, box_w, box_h, b.rects, 0, b.texts, 0, b.widgets, 0);
-        b.float_right = s.floating && s.float_right;
-
-        b.box.x = cursor_x_ + lead;
-        cursor_x_ = b.box.x + b.box.w;
-        space_pending_ = false;
-        boxes_.push_back(std::move(b));
+        return b;
     }
 
-        bool background_image_rect(const Node* node, const ComputedStyle& s, int x, int y, int w, int h,
+    static void relative_offset(const ComputedStyle& s, int cw, int& dx, int& dy) {
+        dx = dy = 0;
+        if (s.position != Position::Relative) return;
+        if (!s.left_len.is_auto()) {
+            dx = s.left_len.resolve(cw);
+        } else if (!s.right_len.is_auto()) {
+            dx = -s.right_len.resolve(cw);
+        }
+        if (!s.top_len.is_auto()) {
+            dy = s.top_len.resolve(0);
+        } else if (!s.bottom_len.is_auto()) {
+            dy = -s.bottom_len.resolve(0);
+        }
+    }
+
+    static void shift_items(int dx, int dy, std::vector<RectCmd>& rects, size_t r0, std::vector<TextRun>& texts,
+                            size_t t0, std::vector<WidgetBox>& widgets, size_t w0) {
+        if (dx == 0 && dy == 0) return;
+        for (size_t i = r0; i < rects.size(); i++) {
+            rects[i].x += dx;
+            rects[i].y += dy;
+            rects[i].tile_x += dx;
+            rects[i].tile_y += dy;
+        }
+        for (size_t i = t0; i < texts.size(); i++) {
+            texts[i].x += dx;
+            texts[i].y += dy;
+        }
+        for (size_t i = w0; i < widgets.size(); i++) {
+            widgets[i].x += dx;
+            widgets[i].y += dy;
+        }
+    }
+
+    void layout_positioned(const Node* node, const ComputedStyle& s, const Inline& parent) {
+        if (alpha_ <= 0) return;
+        bool fixed = s.position == Position::Fixed;
+        int cb_left = fixed ? view_left_ : pos_left_;
+        int cb_right = fixed ? view_right_ : pos_right_;
+        int cb_top = fixed ? 0 : pos_top_;
+        int cw = std::max(1, cb_right - cb_left);
+        BoxMetrics m = box_metrics(s, cw);
+        int inner = m.horizontal_inner();
+        int outer = m.margin[3] + m.margin[1] + inner;
+        bool has_l = !s.left_len.is_auto();
+        bool has_r = !s.right_len.is_auto();
+        int l = s.left_len.resolve(cw);
+        int r = s.right_len.resolve(cw);
+
+        int want = -1;
+        if (!s.width.is_auto()) {
+            want = s.width.resolve(cw) - (s.border_box ? inner : 0);
+        } else if (has_l && has_r) {
+            want = cw - l - r - outer;
+        }
+        int width = want >= 0 ? want : cw - (has_l ? l : 0) - (has_r ? r : 0) - outer;
+        if (!s.max_width.is_auto()) width = std::min(width, s.max_width.resolve(cw) - (s.border_box ? inner : 0));
+        width = std::max(width, 1);
+
+        Inline in = inline_for(node, s, parent);
+        in.alpha = parent.alpha;
+        in.has_bg = false;
+        std::unique_ptr<LayoutEngine> child = nested(node, s, in, width);
+        if (want < 0) {
+            int used = std::clamp(child->max_right_, 0, width);
+            if (used < width && child->needs_relayout_) child = nested(node, s, in, used);
+            width = used;
+        }
+
+        LineBox b = wrap_child(node, s, m, *child, width);
+        int border_w = width + inner;
+        int static_x = s.display == DisplayKind::Inline ? cursor_x_ : left_;
+        if (has_l && has_r && !s.width.is_auto() && m.margin_auto[3] && m.margin_auto[1]) {
+            b.box.x = cb_left + l + std::max(0, (cw - l - r - border_w) / 2);
+        } else if (has_l) {
+            b.box.x = cb_left + l;
+        } else if (has_r) {
+            b.box.x = cb_right - r - b.box.w;
+        } else {
+            b.box.x = static_x;
+        }
+        b.box.y = s.top_len.is_auto() ? y_ + pending_space_ : cb_top + s.top_len.resolve(0);
+
+        if (alpha_ < 1) {
+            for (RectCmd& rc : b.rects) rc.alpha = (uint8_t)std::lround(rc.alpha * alpha_);
+            for (TextRun& t : b.texts) t.alpha = (uint8_t)std::lround(t.alpha * alpha_);
+        }
+        if (s.z_index < 0) {
+            emit_box(b);
+        } else {
+            positioned_.emplace_back(s.z_index, std::move(b));
+        }
+    }
+
+    int emit_positioned() {
+        std::stable_sort(positioned_.begin(), positioned_.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        int bottom = 0;
+        for (auto& entry : positioned_) {
+            LineBox& b = entry.second;
+            int inner = 0;
+            for (const RectCmd& r : b.rects) inner = std::max(inner, r.layer);
+            for (const TextRun& t : b.texts) inner = std::max(inner, t.layer);
+            for (RectCmd& r : b.rects) r.layer += next_layer_;
+            for (TextRun& t : b.texts) t.layer += next_layer_;
+            next_layer_ += inner + 1;
+            bottom = std::max(bottom, b.box.y + b.box.h);
+            emit_box(b);
+        }
+        positioned_.clear();
+        return bottom;
+    }
+
+    bool background_image_rect(const Node* node, const ComputedStyle& s, int x, int y, int w, int h,
                                RectCmd& out) const {
         if (!s.visible || s.background_image.url.empty() || !images_ || w <= 0 || h <= 0) return false;
         auto it = images_->find(node);
@@ -1019,13 +1178,27 @@ private:
         emit();
     }
 
-    void layout_control(const Node* node, const ComputedStyle& s) {
+    void layout_control(const Node* node, const ComputedStyle& s, const Inline& parent) {
+        const std::string& tag = node->tag;
+        std::string type = to_lower(node->attr("type"));
+        if (tag == "input" && type == "hidden") return;
+        if (s.opacity_zero) return;
+        bool is_toggle = tag == "input" && (type == "checkbox" || type == "radio");
+        bool styled = s.appearance_none || (s.author_box && !is_toggle);
+        if (tag == "button" && (styled || has_graphic(node))) {
+            layout_rich_button(node, s, parent, styled);
+            return;
+        }
+        if (styled) {
+            place_control(s, styled_control(node, s, type));
+            return;
+        }
+
         int css_w = -1;
         if (!s.width.is_auto()) {
             css_w = std::clamp(s.width.resolve(right_ - left_), 40, max_widget_width());
         }
 
-        const std::string& tag = node->tag;
         if (tag == "textarea") {
             place_box(text_area(node, css_w));
             return;
@@ -1039,25 +1212,297 @@ private:
             return;
         }
 
-        std::string type = to_lower(node->attr("type"));
-        if (type == "hidden") return;
-        if (type == "checkbox" || type == "radio") {
+        if (is_toggle) {
             place_box(toggle(node, type == "radio"));
             return;
         }
         if (type == "submit" || type == "reset" || type == "button" || type == "image" ||
             type == "file") {
-            std::string label = node->attr("value");
-            if (!node->attrs.count("value")) {
-                if (type == "submit") label = "Submit";
-                if (type == "reset") label = "Reset";
-                if (type == "file") label = "Choose file";
-                if (type == "image") label = node->attr("alt").empty() ? "Submit" : node->attr("alt");
-            }
-            place_box(button(node, label));
+            place_box(button(node, button_label(node, type)));
             return;
         }
         place_box(text_field(node, type == "password", css_w));
+    }
+
+    static std::string button_label(const Node* node, const std::string& type) {
+        if (node->attrs.count("value")) return node->attr("value");
+        if (type == "submit") return "Submit";
+        if (type == "reset") return "Reset";
+        if (type == "file") return "Choose file";
+        if (type == "image") return node->attr("alt").empty() ? "Submit" : node->attr("alt");
+        return "";
+    }
+
+    static bool has_graphic(const Node* node) {
+        for (const auto& child : node->children) {
+            const Node* c = child.get();
+            if (c->type != NodeType::Element) continue;
+            if (c->tag == "img" || c->tag == "svg" || has_graphic(c)) return true;
+        }
+        return false;
+    }
+
+    static FontKey control_font(const ComputedStyle& s) {
+        FontKey font;
+        font.px = std::clamp(s.font_px, 8, 72);
+        font.bold = s.bold;
+        font.italic = s.italic;
+        font.mono = s.mono;
+        return font;
+    }
+
+    std::string fit_text(const std::string& text, int max_w, const FontKey& font, bool keep_end) {
+        std::string s = text;
+        while (!s.empty() && metrics_.measure(s, font) > max_w) {
+            if (keep_end) {
+                s.erase(0, next_char(s, 0));
+            } else {
+                s.erase(prev_char(s, s.size()));
+            }
+        }
+        return s;
+    }
+
+    void add_text(LineBox& b, const std::string& text, int x, int y, const FontKey& font, uint32_t color) {
+        if (text.empty()) return;
+        TextRun run;
+        run.x = x;
+        run.y = y;
+        run.w = metrics_.measure(text, font);
+        run.h = metrics_.line_height(font);
+        run.text = text;
+        run.font = font;
+        run.color = color;
+        b.texts.push_back(std::move(run));
+    }
+
+    LineBox styled_control(const Node* node, const ComputedStyle& s, const std::string& type) {
+        const std::string& tag = node->tag;
+        int cw = right_ - left_;
+        BoxMetrics m = box_metrics(s, cw);
+        FontKey font = control_font(s);
+        int lh = metrics_.line_height(font);
+        bool focused = node == focused_;
+
+        WidgetKind kind = WidgetKind::TextField;
+        std::string text;
+        int rows = 1;
+        if (tag == "textarea") {
+            kind = WidgetKind::TextArea;
+            text = control_value(node);
+            rows = std::atoi(node->attr("rows").c_str());
+            if (rows <= 0) rows = 2;
+            rows = std::min(rows, 30);
+        } else if (tag == "select") {
+            kind = WidgetKind::Select;
+            const Node* chosen = selected_option(node);
+            text = chosen ? collapse_spaces(text_content(chosen)) : "";
+        } else if (tag == "button") {
+            kind = WidgetKind::Button;
+            text = collapse_spaces(text_content(node));
+        } else if (type == "checkbox" || type == "radio") {
+            kind = type == "radio" ? WidgetKind::Radio : WidgetKind::Checkbox;
+        } else if (type == "submit" || type == "reset" || type == "button" || type == "image" || type == "file") {
+            kind = WidgetKind::Button;
+            text = button_label(node, type);
+        } else {
+            text = node->attr("value");
+            if (type == "password") {
+                std::string dots;
+                for (size_t i = 0; i < text.size(); i = next_char(text, i)) dots += kBullet;
+                text = dots;
+            }
+        }
+        bool typing = kind == WidgetKind::TextField || kind == WidgetKind::TextArea;
+        bool is_toggle = kind == WidgetKind::Checkbox || kind == WidgetKind::Radio;
+        bool placeholder = false;
+        if (typing && text.empty() && !focused) {
+            text = node->attr("placeholder");
+            placeholder = true;
+        }
+        if (s.text_hidden) text.clear();
+        bool arrow = kind == WidgetKind::Select && !s.appearance_none;
+
+        int inner = m.horizontal_inner();
+        int content_w = 0;
+        if (!s.width.is_auto()) {
+            content_w = s.width.resolve(cw) - (s.border_box ? inner : 0);
+        } else if (is_toggle) {
+            content_w = kToggleSize;
+        } else if (kind == WidgetKind::Button) {
+            content_w = text.empty() ? 0 : metrics_.measure(text, font);
+        } else if (kind == WidgetKind::Select) {
+            for (const Node* option : select_options(node)) {
+                content_w = std::max(content_w, metrics_.measure(collapse_spaces(text_content(option)), font));
+            }
+            if (arrow) content_w += kSelectArrowArea;
+        } else {
+            int chars = std::atoi(node->attr(kind == WidgetKind::TextArea ? "cols" : "size").c_str());
+            if (chars <= 0) chars = 20;
+            content_w = chars * metrics_.measure("0", font);
+        }
+        if (!s.max_width.is_auto()) {
+            content_w = std::min(content_w, s.max_width.resolve(cw) - (s.border_box ? inner : 0));
+        }
+        content_w = std::clamp(content_w, 0, std::max(0, cw - inner));
+
+        int vinner = m.vertical_inner();
+        int content_h = 0;
+        if (s.height.is_fixed()) {
+            content_h = s.height.resolve(0) - (s.border_box ? vinner : 0);
+        } else if (is_toggle) {
+            content_h = kToggleSize;
+        } else {
+            content_h = (kind == WidgetKind::TextArea ? rows : 1) * lh;
+        }
+        content_h = std::clamp(content_h, 0, kMaxMinHeight);
+
+        int box_w = content_w + inner;
+        int box_h = content_h + vinner;
+        int mt = std::max(0, m.margin[0]);
+        int mb = std::max(0, m.margin[2]);
+        int ox = m.margin[3];
+        int cx = ox + m.border[3] + m.padding[3];
+        int cy = mt + m.border[0] + m.padding[0];
+
+        LineBox b;
+        b.widget = false;
+        b.box.node = node;
+        b.box.kind = kind;
+        b.box.w = std::max(0, m.margin[3] + box_w + m.margin[1]);
+        b.box.h = mt + box_h + mb;
+
+        if (s.has_background) b.rects.push_back(make_rect(ox, mt, box_w, box_h, s.background, node));
+        RectCmd picture;
+        if (background_image_rect(node, s, ox, mt, box_w, box_h, picture)) b.rects.push_back(picture);
+        border_rects(s, m, ox, mt, box_w, box_h, b.rects, node);
+
+        uint32_t color = placeholder ? kPlaceholder : s.color;
+        int baseline = cy + content_h;
+        if (kind == WidgetKind::TextArea) {
+            std::vector<std::string> lines = split_lines(text);
+            size_t first = 0;
+            if (focused && lines.size() > (size_t)rows) first = lines.size() - rows;
+            for (size_t i = first; i < lines.size() && i < first + rows; i++) {
+                bool last = i + 1 == lines.size();
+                int y = cy + (int)(i - first) * lh;
+                std::string shown = fit_text(lines[i], content_w - 2, font, focused && last);
+                add_text(b, shown, cx, y, font, color);
+                if (focused && last) {
+                    int caret_x = cx + (shown.empty() ? 0 : metrics_.measure(shown, font));
+                    b.rects.push_back(make_rect(caret_x, y, 1, lh, s.color));
+                }
+            }
+            baseline = cy + metrics_.ascent(font);
+        } else if (!is_toggle) {
+            int ty = cy + (content_h - lh) / 2;
+            int room = content_w - (arrow ? kSelectArrowArea : 0) - (focused ? 2 : 0);
+            std::string shown = fit_text(text, room, font, focused && !placeholder);
+            int tw = shown.empty() ? 0 : metrics_.measure(shown, font);
+            int tx = kind == WidgetKind::Button ? cx + (content_w - tw) / 2 : cx;
+            add_text(b, shown, tx, ty, font, color);
+            if (focused && typing) b.rects.push_back(make_rect(placeholder ? cx : cx + tw, ty, 1, lh, s.color));
+            if (arrow) {
+                int arrow_x = cx + content_w - kSelectArrowArea + 6;
+                int arrow_y = cy + content_h / 2 - 2;
+                for (int i = 0; i < 4; i++) b.rects.push_back(make_rect(arrow_x + i, arrow_y + i, 7 - 2 * i, 1, s.color));
+            }
+            if (!text.empty() || typing) baseline = ty + metrics_.ascent(font);
+        }
+
+        WidgetBox hit;
+        hit.kind = kind;
+        hit.node = node;
+        hit.x = ox;
+        hit.y = mt;
+        hit.w = box_w;
+        hit.h = box_h;
+        b.widgets.push_back(hit);
+        b.ascent = baseline;
+        apply_effects(s, ox, mt, box_w, box_h, b.rects, 0, b.texts, 0, b.widgets, 0);
+        return b;
+    }
+
+    void layout_rich_button(const Node* node, const ComputedStyle& s, const Inline& parent, bool styled) {
+        ComputedStyle look = s;
+        if (!styled) {
+            look.padding[0].px = look.padding[2].px = kWidgetPadY;
+            look.padding[1].px = look.padding[3].px = kButtonPadX;
+        }
+        BoxMetrics m = box_metrics(look, right_ - left_);
+        layout_atomic(node, look, inline_for(node, look, parent));
+        LineBox& b = boxes_.back();
+        int mt = std::max(0, m.margin[0]);
+        int mb = std::max(0, m.margin[2]);
+        WidgetBox hit;
+        hit.kind = WidgetKind::Button;
+        hit.node = node;
+        hit.x = m.margin[3];
+        hit.y = mt;
+        hit.w = std::max(0, b.box.w - m.margin[3] - m.margin[1]);
+        hit.h = std::max(0, b.box.h - mt - mb);
+        if (!styled) {
+            b.rects.insert(b.rects.begin(), make_rect(hit.x + 1, hit.y + 1, hit.w - 2, hit.h - 2, kButtonBg));
+            b.rects.insert(b.rects.begin(), make_rect(hit.x, hit.y, hit.w, hit.h, kWidgetBorder));
+        }
+        b.widgets.push_back(hit);
+    }
+
+    void place_control(const ComputedStyle& s, LineBox b) {
+        if (s.position == Position::Absolute || s.position == Position::Fixed) {
+            b.box.x = cursor_x_;
+            if (s.has_right) {
+                b.box.x = pos_right_ - s.right_px - b.box.w;
+            } else if (s.has_left) {
+                b.box.x = pos_left_ + s.left_px;
+            }
+            b.box.y = s.has_top ? pos_top_ + s.top_px : y_ + pending_space_;
+            emit_box(b);
+            return;
+        }
+        if (s.display == DisplayKind::Block || s.display == DisplayKind::ListItem) {
+            flush_line();
+            int cw = right_ - left_;
+            BoxMetrics m = box_metrics(s, cw);
+            int border_w = b.box.w - m.margin[3] - m.margin[1];
+            int offset = 0;
+            if (m.margin_auto[3] && m.margin_auto[1]) {
+                offset = std::max(0, (cw - border_w) / 2);
+            } else if (m.margin_auto[3]) {
+                offset = std::max(0, cw - border_w - std::max(0, m.margin[1]));
+            }
+            if (offset != 0) needs_relayout_ = true;
+            TextAlign saved = align_;
+            align_ = TextAlign::Left;
+            b.box.x = left_ + offset;
+            cursor_x_ = b.box.x + b.box.w;
+            boxes_.push_back(std::move(b));
+            flush_line();
+            align_ = saved;
+            return;
+        }
+        place_box(std::move(b));
+    }
+
+    void emit_box(LineBox& b) {
+        for (RectCmd r : b.rects) {
+            r.x += b.box.x;
+            r.y += b.box.y;
+            r.tile_x += b.box.x;
+            r.tile_y += b.box.y;
+            dl_.rects.push_back(r);
+        }
+        for (TextRun& t : b.texts) {
+            t.x += b.box.x;
+            t.y += b.box.y;
+            dl_.texts.push_back(std::move(t));
+        }
+        for (WidgetBox w : b.widgets) {
+            w.x += b.box.x;
+            w.y += b.box.y;
+            dl_.widgets.push_back(w);
+        }
+        if (b.widget) dl_.widgets.push_back(b.box);
     }
 
     int text_width(const std::string& text) {
@@ -1358,24 +1803,7 @@ private:
         for (LineBox& b : boxes_) {
             if (!b.float_right) b.box.x += shift;
             b.box.y = baseline - b.ascent;
-            for (RectCmd r : b.rects) {
-                r.x += b.box.x;
-                r.y += b.box.y;
-                r.tile_x += b.box.x;
-                r.tile_y += b.box.y;
-                dl_.rects.push_back(r);
-            }
-            for (TextRun& t : b.texts) {
-                t.x += b.box.x;
-                t.y += b.box.y;
-                dl_.texts.push_back(std::move(t));
-            }
-            for (WidgetBox w : b.widgets) {
-                w.x += b.box.x;
-                w.y += b.box.y;
-                dl_.widgets.push_back(w);
-            }
-            if (b.widget) dl_.widgets.push_back(b.box);
+            emit_box(b);
         }
         line_.clear();
         boxes_.clear();

@@ -125,6 +125,18 @@ struct ComputedStyle {
     bool max_height_zero = false;
     bool opacity_zero = false;
     bool indent_hidden = false;
+    bool text_hidden = false;
+    bool author_box = false;
+    bool appearance_none = false;
+    bool has_left = false;
+    bool has_top = false;
+    bool has_right = false;
+    int right_px = 0;
+    Length left_len = auto_length();
+    Length top_len = auto_length();
+    Length right_len = auto_length();
+    Length bottom_len = auto_length();
+    int z_index = 0;
 
     float opacity = 1;
     Transform transform;

@@ -34,6 +34,7 @@ struct TextRun {
     float angle = 0;
     float scale_x = 1;
     float scale_y = 1;
+    int layer = 0;
 
 };
 
@@ -47,6 +48,7 @@ struct RectCmd {
     int tile_x = 0, tile_y = 0, tile_w = 0, tile_h = 0;
     bool repeat_x = false;
     bool repeat_y = false;
+    int layer = 0;
 };
 
 struct Rect {

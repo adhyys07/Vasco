@@ -4,11 +4,14 @@
 #include <SDL_ttf.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <map>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <vector>
 
 #include "ui/images.h"
 
@@ -68,6 +71,122 @@ bool find_fonts(FontFiles& out, std::string& err) {
     return false;
 }
 
+std::vector<std::string> find_fallback_fonts() {
+    static const char* const candidates[] = {
+        "C:/Windows/Fonts/Nirmala.ttc",
+        "C:/Windows/Fonts/NirmalaUI.ttf",
+        "C:/Windows/Fonts/seguisym.ttf",
+        "C:/Windows/Fonts/seguiemj.ttf",
+        "C:/Windows/Fonts/tahoma.ttf",
+        "C:/Windows/Fonts/LeelawUI.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/YuGothR.ttc",
+        "C:/Windows/Fonts/malgun.ttf",
+        "C:/Windows/Fonts/ebrima.ttf",
+        "C:/Windows/Fonts/gadugi.ttf",
+        "C:/Windows/Fonts/mvboli.ttf",
+        "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Apple Color Emoji.ttc",
+    };
+    std::vector<std::string> out;
+    for (const char* path : candidates) {
+        if (file_exists(path)) out.push_back(path);
+    }
+    return out;
+}
+
+struct ScriptInfo {
+    const char* tag;
+    bool rtl;
+};
+
+ScriptInfo script_of(uint32_t cp) {
+    struct Range {
+        uint32_t lo, hi;
+        const char* tag;
+        bool rtl;
+    };
+    static const Range ranges[] = {
+        {0x0590, 0x05FF, "Hebr", true}, {0x0600, 0x06FF, "Arab", true}, {0x0750, 0x077F, "Arab", true},
+        {0x08A0, 0x08FF, "Arab", true}, {0xFB50, 0xFDFF, "Arab", true}, {0xFE70, 0xFEFF, "Arab", true},
+        {0x0900, 0x097F, "Deva", false}, {0x0980, 0x09FF, "Beng", false}, {0x0A00, 0x0A7F, "Guru", false},
+        {0x0A80, 0x0AFF, "Gujr", false}, {0x0B00, 0x0B7F, "Orya", false}, {0x0B80, 0x0BFF, "Taml", false},
+        {0x0C00, 0x0C7F, "Telu", false}, {0x0C80, 0x0CFF, "Knda", false}, {0x0D00, 0x0D7F, "Mlym", false},
+        {0x0D80, 0x0DFF, "Sinh", false}, {0x0E00, 0x0E7F, "Thai", false}, {0x0E80, 0x0EFF, "Laoo", false},
+        {0x0F00, 0x0FFF, "Tibt", false}, {0x1000, 0x109F, "Mymr", false}, {0x1780, 0x17FF, "Khmr", false},
+        {0xA8E0, 0xA8FF, "Deva", false},
+    };
+    for (const Range& r : ranges) {
+        if (cp >= r.lo && cp <= r.hi) return {r.tag, r.rtl};
+    }
+    return {nullptr, false};
+}
+
+bool is_joiner(uint32_t cp) {
+    return cp == 0x200C || cp == 0x200D || (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+           (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F) ||
+           (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+uint32_t next_codepoint(const std::string& s, size_t& i) {
+    unsigned char c = (unsigned char)s[i];
+    int extra = c < 0x80 ? 0 : (c >> 5) == 0x6 ? 1 : (c >> 4) == 0xE ? 2 : (c >> 3) == 0x1E ? 3 : 0;
+    uint32_t cp = extra == 0 ? c : extra == 1 ? (c & 0x1F) : extra == 2 ? (c & 0x0F) : (c & 0x07);
+    i++;
+    for (int k = 0; k < extra && i < s.size(); k++, i++) {
+        unsigned char cc = (unsigned char)s[i];
+        if ((cc & 0xC0) != 0x80) break;
+        cp = (cp << 6) | (cc & 0x3F);
+    }
+    return cp;
+}
+
+bool is_ascii(const std::string& s) {
+    for (char c : s) {
+        if ((unsigned char)c >= 0x80) return false;
+    }
+    return true;
+}
+
+bool rtl_follows(const std::string& text, size_t i, const char* script) {
+    while (i < text.size()) {
+        uint32_t cp = next_codepoint(text, i);
+        if ((cp < 0x80 && !std::isalpha((int)cp)) || cp == 0xA0 || is_joiner(cp)) continue;
+        return script_of(cp).tag == script;
+    }
+    return false;
+}
+
+struct Segment {
+    std::string text;
+    TTF_Font* font = nullptr;
+    const char* script = nullptr;
+    bool rtl = false;
+};
+
+void prepare(const Segment& seg) {
+    if (!seg.script) return;
+    TTF_SetFontScriptName(seg.font, seg.script);
+    TTF_SetFontDirection(seg.font, seg.rtl ? TTF_DIRECTION_RTL : TTF_DIRECTION_LTR);
+}
+
+void restore(const Segment& seg) {
+    if (!seg.script) return;
+    TTF_SetFontScriptName(seg.font, "Zzzz");
+    TTF_SetFontDirection(seg.font, TTF_DIRECTION_LTR);
+}
+
 SDL_Color to_sdl_color(uint32_t rgb) {
     SDL_Color c;
     c.r = (Uint8)((rgb >> 16) & 0xFF);
@@ -106,6 +225,9 @@ struct Renderer::Impl {
     SDL_Renderer* renderer = nullptr;
     FontFiles files;
     std::map<FontKey, TTF_Font*> fonts;
+    std::vector<std::string> fallback_files;
+    std::map<std::tuple<size_t, int, bool, bool>, TTF_Font*> fallback_fonts;
+    std::unordered_map<uint64_t, int> coverage;
     std::map<std::string, SDL_Texture*> textures;
     ImageStore* images = nullptr;
     std::unordered_map<uint64_t, SDL_Texture*> image_textures;  // by ImageStore frame key
@@ -279,6 +401,131 @@ struct Renderer::Impl {
         return font;
     }
 
+    TTF_Font* fallback_font(size_t index, const FontKey& key) {
+        int px = key.px > 0 ? key.px : 16;
+        auto id = std::make_tuple(index, px, key.bold, key.italic);
+        auto it = fallback_fonts.find(id);
+        if (it != fallback_fonts.end()) return it->second;
+        TTF_Font* font = TTF_OpenFont(fallback_files[index].c_str(), px);
+        if (font) {
+            int style = TTF_STYLE_NORMAL;
+            if (key.bold) style |= TTF_STYLE_BOLD;
+            if (key.italic) style |= TTF_STYLE_ITALIC;
+            if (style != TTF_STYLE_NORMAL) TTF_SetFontStyle(font, style);
+        }
+        fallback_fonts[id] = font;
+        return font;
+    }
+
+    int font_index_for(uint32_t cp, const FontKey& key, TTF_Font* primary) {
+        uint64_t id = ((uint64_t)(key.mono ? 3 : key.bold ? 1 : key.italic ? 2 : 0) << 32) | cp;
+        auto it = coverage.find(id);
+        if (it != coverage.end()) return it->second;
+        int chosen = -1;
+        if (!TTF_GlyphIsProvided32(primary, cp)) {
+            for (size_t i = 0; i < fallback_files.size(); i++) {
+                TTF_Font* f = fallback_font(i, key);
+                if (f && TTF_GlyphIsProvided32(f, cp)) {
+                    chosen = (int)i;
+                    break;
+                }
+            }
+        }
+        coverage[id] = chosen;
+        return chosen;
+    }
+
+    std::vector<Segment> segments(const std::string& text, const FontKey& key) {
+        std::vector<Segment> out;
+        TTF_Font* primary = font_for(key);
+        if (!primary) return out;
+        if (is_ascii(text)) {
+            out.push_back(Segment{text, primary, nullptr, false});
+            return out;
+        }
+        int current = -2;
+        size_t i = 0;
+        while (i < text.size()) {
+            size_t start = i;
+            uint32_t cp = next_codepoint(text, i);
+            ScriptInfo info = script_of(cp);
+            int index = current;
+            if (current == -2 || !is_joiner(cp)) index = font_index_for(cp, key, primary);
+            bool neutral = (cp < 0x80 && !std::isalpha((int)cp)) || cp == 0xA0 || is_joiner(cp);
+            bool new_script = !neutral && !out.empty() && info.tag != out.back().script &&
+                              (info.tag || out.back().script);
+            if (neutral && !out.empty() && out.back().rtl && !rtl_follows(text, i, out.back().script)) {
+                new_script = true;
+                info = ScriptInfo{nullptr, false};
+                index = -1;
+            }
+            if (out.empty() || index != current || new_script) {
+                TTF_Font* font = index >= 0 ? fallback_font((size_t)index, key) : primary;
+                out.push_back(Segment{"", font ? font : primary, nullptr, false});
+                current = index;
+            }
+            Segment& seg = out.back();
+            if (info.tag && !seg.script) {
+                seg.script = info.tag;
+                seg.rtl = info.rtl;
+            }
+            seg.text.append(text, start, i - start);
+        }
+        return out;
+    }
+
+    int measure_text(const std::string& text, const FontKey& key) {
+        int total = 0;
+        for (const Segment& seg : segments(text, key)) {
+            int w = 0, h = 0;
+            prepare(seg);
+            if (TTF_SizeUTF8(seg.font, seg.text.c_str(), &w, &h) == 0) total += w;
+            restore(seg);
+        }
+        return total;
+    }
+
+    SDL_Surface* render_text(const std::string& text, const FontKey& key, uint32_t color) {
+        std::vector<Segment> parts = segments(text, key);
+        if (parts.empty()) return nullptr;
+        SDL_Color fg = to_sdl_color(color);
+        if (parts.size() == 1 && !parts[0].script && parts[0].font == font_for(key)) {
+            return TTF_RenderUTF8_Blended(parts[0].font, text.c_str(), fg);
+        }
+        TTF_Font* primary = font_for(key);
+        int base = TTF_FontAscent(primary);
+        std::vector<SDL_Surface*> pieces;
+        std::vector<int> offsets;
+        int width = 0;
+        int height = TTF_FontHeight(primary);
+        for (const Segment& seg : parts) {
+            prepare(seg);
+            SDL_Surface* piece = TTF_RenderUTF8_Blended(seg.font, seg.text.c_str(), fg);
+            restore(seg);
+            if (!piece) continue;
+            int offset = base - TTF_FontAscent(seg.font);
+            pieces.push_back(piece);
+            offsets.push_back(offset);
+            width += piece->w;
+            height = std::max(height, offset + piece->h);
+        }
+        if (pieces.empty()) return nullptr;
+        SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, std::max(1, width), std::max(1, height), 32,
+                                                          SDL_PIXELFORMAT_ARGB8888);
+        if (out) {
+            SDL_FillRect(out, nullptr, SDL_MapRGBA(out->format, fg.r, fg.g, fg.b, 0));
+            int x = 0;
+            for (size_t i = 0; i < pieces.size(); i++) {
+                SDL_SetSurfaceBlendMode(pieces[i], SDL_BLENDMODE_NONE);
+                SDL_Rect dest{x, offsets[i], pieces[i]->w, pieces[i]->h};
+                SDL_BlitSurface(pieces[i], nullptr, out, &dest);
+                x += pieces[i]->w;
+            }
+        }
+        for (SDL_Surface* piece : pieces) SDL_FreeSurface(piece);
+        return out;
+    }
+
     SDL_Texture* texture_for(const std::string& text, const FontKey& key, uint32_t color, int& w,
                              int& h) {
         char prefix[64];
@@ -295,7 +542,7 @@ struct Renderer::Impl {
         TTF_Font* font = font_for(key);
         if (!font || text.empty()) return nullptr;
 
-        SDL_Surface* surface = TTF_RenderUTF8_Blended(font, text.c_str(), to_sdl_color(color));
+        SDL_Surface* surface = render_text(text, key, color);
         if (!surface) return nullptr;
 
         SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer, surface);
@@ -340,6 +587,7 @@ bool Renderer::init(int width, int height, std::string& err) {
         return false;
     }
     if (!find_fonts(impl_->files, err)) return false;
+    impl_->fallback_files = find_fallback_fonts();
 
     impl_->window = SDL_CreateWindow("minibrowser", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                      width, height, SDL_WINDOW_RESIZABLE);
@@ -371,7 +619,10 @@ void Renderer::shutdown() {
         if (kv.second) TTF_CloseFont(kv.second);
     }
     impl_->fonts.clear();
-
+    for (auto& kv : impl_->fallback_fonts) {
+        if (kv.second) TTF_CloseFont(kv.second);
+    }
+    impl_->fallback_fonts.clear();
     if (impl_->renderer) {
         SDL_DestroyRenderer(impl_->renderer);
         impl_->renderer = nullptr;
@@ -388,9 +639,7 @@ void Renderer::shutdown() {
 int Renderer::measure(const std::string& utf8, const FontKey& font) {
     TTF_Font* f = impl_->font_for(font);
     if (!f || utf8.empty()) return 0;
-    int w = 0, h = 0;
-    if (TTF_SizeUTF8(f, utf8.c_str(), &w, &h) != 0) return 0;
-    return w;
+    return impl_->measure_text(utf8, font);
 }
 
 int Renderer::line_height(const FontKey& font) {
@@ -433,26 +682,26 @@ void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& cl
     SDL_Rect clip_rect{clip.x, clip.y, clip.w, clip.h};
     SDL_RenderSetClipRect(impl_->renderer, &clip_rect);
 
-        for (const RectCmd& r : list.rects) {
+    auto draw_rect = [&](const RectCmd& r) {
         SDL_Rect dest{r.x + dx, r.y + dy, r.w, r.h};
         int reach = r.angle != 0 ? std::max(r.w, r.h) : 0;  // a turned box can reach past its rectangle
-        if (dest.y + dest.h + reach < clip.y || dest.y - reach > clip.y + clip.h) continue;
+        if (dest.y + dest.h + reach < clip.y || dest.y - reach > clip.y + clip.h) return;
         if (r.image >= 0) {
             impl_->draw_image(r, dx, dy, clip_rect);
         } else {
             impl_->fill(dest, r.color, r.alpha, r.angle);
         }
-    }
+    };
 
-    for (const TextRun& run : list.texts) {
-        if (run.hidden || run.alpha == 0) continue;
+    auto draw_text = [&](const TextRun& run) {
+        if (run.hidden || run.alpha == 0) return;
         int screen_y = run.y + dy;
         int reach = run.angle != 0 ? std::max(run.w, run.h) : 0;
-        if (screen_y + run.h + reach < clip.y || screen_y - reach > clip.y + clip.h) continue;
+        if (screen_y + run.h + reach < clip.y || screen_y - reach > clip.y + clip.h) return;
 
         int w = 0, h = 0;
         SDL_Texture* texture = impl_->texture_for(run.text, run.font, run.color, w, h);
-        if (!texture) continue;
+        if (!texture) return;
 
         SDL_SetTextureAlphaMod(texture, run.alpha);
         bool plain = run.angle == 0 && run.scale_x == 1 && run.scale_y == 1;
@@ -470,6 +719,29 @@ void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& cl
             int lh = (int)std::lround(h * run.scale_y);
             SDL_Rect line{run.x + dx, screen_y + lh - 2, lw, 1};
             impl_->fill(line, run.color, run.alpha, 0);
+        }
+    };
+
+    int top = 0;
+    for (const RectCmd& r : list.rects) top = std::max(top, r.layer);
+    for (const TextRun& run : list.texts) top = std::max(top, run.layer);
+    if (top == 0) {
+        for (const RectCmd& r : list.rects) draw_rect(r);
+        for (const TextRun& run : list.texts) draw_text(run);
+    } else {
+        std::vector<const RectCmd*> rects;
+        std::vector<const TextRun*> texts;
+        rects.reserve(list.rects.size());
+        texts.reserve(list.texts.size());
+        for (const RectCmd& r : list.rects) rects.push_back(&r);
+        for (const TextRun& run : list.texts) texts.push_back(&run);
+        std::stable_sort(rects.begin(), rects.end(), [](const RectCmd* a, const RectCmd* b) { return a->layer < b->layer; });
+        std::stable_sort(texts.begin(), texts.end(), [](const TextRun* a, const TextRun* b) { return a->layer < b->layer; });
+        size_t ri = 0, ti = 0;
+        while (ri < rects.size() || ti < texts.size()) {
+            int layer = std::min(ri < rects.size() ? rects[ri]->layer : top, ti < texts.size() ? texts[ti]->layer : top);
+            while (ri < rects.size() && rects[ri]->layer == layer) draw_rect(*rects[ri++]);
+            while (ti < texts.size() && texts[ti]->layer == layer) draw_text(*texts[ti++]);
         }
     }
 

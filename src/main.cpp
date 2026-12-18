@@ -1305,6 +1305,58 @@ struct Browser {
         return "";
     }
 
+    static WidgetKind control_kind(const Node* control) {
+        if (control->tag == "textarea") return WidgetKind::TextArea;
+        if (control->tag == "select") return WidgetKind::Select;
+        if (control->tag == "button") return WidgetKind::Button;
+        std::string type = lower(control->attr("type"));
+        if (type == "checkbox") return WidgetKind::Checkbox;
+        if (type == "radio") return WidgetKind::Radio;
+        if (type == "submit" || type == "reset" || type == "button" || type == "image" || type == "file") {
+            return WidgetKind::Button;
+        }
+        return WidgetKind::TextField;
+    }
+
+    static bool is_form_control(const Node* node) {
+        if (!node || node->type != NodeType::Element) return false;
+        const std::string& tag = node->tag;
+        if (tag == "input") return lower(node->attr("type")) != "hidden";
+        return tag == "select" || tag == "textarea" || tag == "button";
+    }
+
+    static const Node* first_control(const Node* node) {
+        for (const auto& child : node->children) {
+            if (is_form_control(child.get())) return child.get();
+            if (const Node* found = first_control(child.get())) return found;
+        }
+        return nullptr;
+    }
+
+    // The control a <label> stands for: its for="id" target, or the first control inside it.
+    const Node* label_control(const Node* node) const {
+        for (const Node* n = node; n; n = n->parent) {
+            if (n->type != NodeType::Element || n->tag != "label") continue;
+            const std::string& id = n->attr("for");
+            const Node* control = id.empty() ? first_control(n) : find_by_id(document.get(), id);
+            return is_form_control(control) ? control : nullptr;
+        }
+        return nullptr;
+    }
+
+    void activate_control(const Node* control) {
+        for (const WidgetBox& box : display_list.widgets) {
+            if (box.node == control) {
+                if (box.kind != WidgetKind::Select) activate(box);
+                return;
+            }
+        }
+        WidgetBox box;
+        box.node = control;
+        box.kind = control_kind(control);
+        if (box.kind != WidgetKind::Select) activate(box);
+    }
+
     void update_cursor() {
         if (mouse_x < 0 || mouse_y < 0) return;
         if (mouse_y < kToolbarHeight || chrome.in_menu(mouse_x, mouse_y)) {
@@ -1562,7 +1614,12 @@ struct Browser {
         std::string href = hit.href.empty() ? link_href(target) : hit.href;
         if (!target && href.empty()) return;
         bool prevented = target && js.fire(target, "click");
-        if (after_js() || prevented || href.empty()) return;
+        if (after_js() || prevented) return;
+        if (href.empty()) {
+            const Node* control = target && in_document(target) ? label_control(target) : nullptr;
+            if (control) activate_control(control);
+            return;
+        }
         follow_link(href);
     }
 

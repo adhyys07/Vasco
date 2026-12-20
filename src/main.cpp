@@ -1,6 +1,7 @@
 #include <SDL.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -609,6 +611,53 @@ std::string about_page() {
     return html;
 }
 
+struct FetchJob {
+    Url url;
+    bool post = false;
+    std::string body;
+    Url referer;
+    bool revalidate = false;
+    HttpProgress progress;
+    std::atomic<bool> done{false};
+    bool ok = false;
+    HttpResponse response;
+    Url final_url;
+    std::string err;
+};
+
+Uint32 g_wake_event = (Uint32)-1;
+
+void start_fetch(const std::shared_ptr<FetchJob>& job) {
+    std::thread([job] {
+        http_set_thread_progress(&job->progress);
+        http_set_thread_revalidate(job->revalidate);
+        if (job->post) {
+            job->ok = http_post(job->url, job->body, "application/x-www-form-urlencoded", job->referer,
+                                job->response, job->final_url, job->err);
+        } else {
+            job->ok = http_get(job->url, job->response, job->final_url, job->err);
+        }
+        http_set_thread_progress(nullptr);
+        job->done = true;
+        if (g_wake_event != (Uint32)-1) {
+            SDL_Event e{};
+            e.type = g_wake_event;
+            SDL_PushEvent(&e);
+        }
+    }).detach();
+
+std::string format_bytes(long long n) {
+    char buf[32];
+    if (n >= 1024LL * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", n / 1048576.0);
+    } else if (n >= 1024) {
+        std::snprintf(buf, sizeof(buf), "%lld KB", n / 1024);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%lld bytes", n);
+    }
+    return buf;
+}
+
 struct Browser {
     Renderer renderer;
     Chrome chrome;
@@ -633,6 +682,13 @@ struct Browser {
     bool has_extension_navigation = false;
     Url extension_navigation;
     int navigation_depth = 0;
+    struct Navigation {
+        std::shared_ptr<FetchJob> job;
+        Url url;
+        bool push_history = false;
+        int hop = 0;
+        bool fallback = false;
+    } nav;
     ImageStore images;
     ImageMap image_map;
     bool images_dirty = true;
@@ -767,64 +823,147 @@ struct Browser {
         h = h * 100 / zoom;
     }
 
-    void load(const Url& start, bool push_history, const FormSubmission* form = nullptr) {
+        void load(const Url& start, bool push_history, const FormSubmission* form = nullptr, bool reload = false,
+              int hop = 0) {
+        stop_loading();
         Url url = start;
-        renderer.set_cursor(Cursor::Progress);
-        for (int hop = 0;; hop++) {
-            chrome.set_url(url.to_string());
-            paint();
+        chrome.set_url(url.to_string());
 
-            std::string internal;
-            Url internal_url;
-            if (url.scheme == "about" && internal_page(url, trusted_page, internal, internal_url)) {
-                show(internal, internal_url, push_history);
-                trusted_page = true;
-                break;
-            }
-
+        std::string internal;
+        Url internal_url;
+        if (url.scheme == "about" && internal_page(url, trusted_page, internal, internal_url)) {
+            show(internal, internal_url, push_history);
+            trusted_page = true;
+            finish_navigation(hop);
+            return;
+        }
+        if (!form && is_extension_url(url)) {
             HttpResponse response;
             Url final_url;
             std::string err;
-            bool ok = form ? http_post(url, form->body, "application/x-www-form-urlencoded",
-                                       current, response, final_url, err)
-                           : extensions.fetch(url, response, final_url, err);
-            if (!ok && !form && hop == 0 && https_fallback && url.scheme == "https") {
-                Url plain = url;
-                plain.scheme = "http";
-                plain.port = 80;
-                std::printf("https failed (%s), trying %s\n", err.c_str(), plain.to_string().c_str());
-                ok = extensions.fetch(plain, response, final_url, err);
-            }
-            https_fallback = false;
-            if (ok && is_google_block(final_url)) {
-                std::printf("google block page: %s\n", final_url.to_string().c_str());
-                show(blocked_page(final_url), final_url, push_history);
-                trusted_page = true;
-            } else if (ok) {
-                show(response.body, final_url, push_history);
-                if (final_url.scheme == "http" || final_url.scheme == "https") {
-                    settings.add_history(final_url.to_string(), page_title);
-                }
-            } else {
-                std::printf("load failed: %s\n", err.c_str());
-                show(error_page(err, url.to_string()), url, push_history);
-            }
+            bool ok = extensions.fetch(url, response, final_url, err);
+            present(ok, response, final_url, url, err, push_history);
+            finish_navigation(hop);
+            return;
+        }
 
-            Url next;
-            bool redirect = js.take_navigation(next);
-            if (!redirect && has_refresh) {
-                next = refresh_url;
-                redirect = true;
+        auto job = std::make_shared<FetchJob>();
+        job->url = url;
+        job->revalidate = reload;
+        if (form) {
+            job->post = true;
+            job->body = form->body;
+            job->referer = current;
+        }
+        nav = Navigation{};
+        nav.job = job;
+        nav.url = url;
+        nav.push_history = push_history;
+        nav.hop = hop;
+        nav.fallback = hop == 0 && https_fallback && !form && url.scheme == "https";
+        https_fallback = false;
+        start_fetch(job);
+        chrome.set_loading(true);
+        renderer.set_cursor(Cursor::Progress);
+        needs_paint = true;
+    }
+
+    void reload() { load(current, false, nullptr, true); }
+
+    void stop_loading() {
+        if (!nav.job) return;
+        nav.job->progress.cancel = true;
+        nav.job.reset();
+        chrome.set_loading(false);
+        renderer.set_cursor(Cursor::Default);
+        needs_paint = true;
+    }
+
+    void stop() {
+        stop_loading();
+        if (!chrome.focused()) chrome.set_url(current.to_string());
+    }
+
+    void present(bool ok, const HttpResponse& response, const Url& final_url, const Url& requested,
+                 const std::string& err, bool push_history) {
+        if (ok && is_google_block(final_url)) {
+            std::printf("google block page: %s\n", final_url.to_string().c_str());
+            show(blocked_page(final_url), final_url, push_history);
+            trusted_page = true;
+        } else if (ok) {
+            show(response.body, final_url, push_history);
+            if (final_url.scheme == "http" || final_url.scheme == "https") {
+                settings.add_history(final_url.to_string(), page_title);
             }
-            if (!redirect || hop + 1 >= kMaxRefreshHops) break;
+        } else {
+            std::printf("load failed: %s\n", err.c_str());
+            show(error_page(err, requested.to_string()), requested, push_history);
+        }
+    }
+
+    bool poll_navigation() {
+        if (!nav.job || !nav.job->done.load()) return false;
+        std::shared_ptr<FetchJob> job = nav.job;
+        nav.job.reset();
+        if (!job->ok && nav.fallback) {
+            Url plain = job->url;
+            plain.scheme = "http";
+            plain.port = 80;
+            std::printf("https failed (%s), trying %s\n", job->err.c_str(), plain.to_string().c_str());
+            auto retry = std::make_shared<FetchJob>();
+            retry->url = plain;
+            retry->revalidate = job->revalidate;
+            nav.job = retry;
+            nav.fallback = false;
+            start_fetch(retry);
+            return true;
+        }
+        Navigation finished = nav;
+        chrome.set_loading(false);
+        renderer.set_cursor(Cursor::Default);
+        http_set_thread_revalidate(job->revalidate);
+        present(job->ok, job->response, job->final_url, finished.url, job->err, finished.push_history);
+        http_set_thread_revalidate(false);
+        needs_paint = true;
+        finish_navigation(finished.hop);
+        return true;
+    }
+
+    void finish_navigation(int hop) {
+        Url next;
+        bool redirect = js.take_navigation(next);
+        if (!redirect && has_refresh) {
+            next = refresh_url;
+            redirect = true;
+        }
+        if (redirect && hop + 1 < kMaxRefreshHops) {
             std::printf("redirect -> %s\n", next.to_string().c_str());
-            url = next;
-            form = nullptr;
-            push_history = false;
+            load(next, false, nullptr, false, hop + 1);
+            return;
         }
         after_js();
-        renderer.set_cursor(Cursor::Default);
+        if (!nav.job) renderer.set_cursor(Cursor::Default);
         update_cursor();
+    }
+
+    void wait_for_navigation(int ms) {
+        Uint32 start = SDL_GetTicks();
+        while (nav.job && SDL_GetTicks() - start < (Uint32)ms) {
+            if (!poll_navigation()) SDL_Delay(20);
+        }
+    }
+
+    std::string loading_status() const {
+        if (!nav.job) return "";
+        long long got = nav.job->progress.received.load();
+        long long total = nav.job->progress.total.load();
+        std::string text = "Loading " + nav.url.host + "...";
+        if (got > 0 && total > 0) {
+            text += " " + format_bytes(got) + " of " + format_bytes(total);
+        } else if (got > 0) {
+            text += " " + format_bytes(got);
+        }
+        return text;
     }
 
     void show(const std::string& html, const Url& url, bool push_history) {
@@ -947,6 +1086,8 @@ struct Browser {
     }
 
     void run_timers() {
+        poll_navigation();
+        if (nav.job) needs_paint = true;
         js.run_timers();
         extensions.run_timers();
         after_js();
@@ -962,7 +1103,9 @@ struct Browser {
         auto merge = [](int a, int b) { return a < 0 ? b : (b < 0 ? a : std::min(a, b)); };
         int delay = merge(js.next_timer_delay(), extensions.next_timer_delay());
         delay = merge(delay, animator.next_frame_delay(animation_clock_ms()));
-        return merge(delay, images.next_frame_delay());
+        delay = merge(delay, images.next_frame_delay());
+        if (nav.job) delay = merge(delay, 150);
+        return delay;
     }
 
     void start_images() {
@@ -1429,8 +1572,13 @@ struct Browser {
             }
             case ChromeAction::Back: back(); break;
             case ChromeAction::Forward: forward(); break;
-            case ChromeAction::Reload: load(current, false); break;
-            case ChromeAction::Home: go_home(); break;
+            case ChromeAction::Reload:
+                if (nav.job) {
+                    stop();
+                } else {
+                    reload();
+                }
+                break;            case ChromeAction::Home: go_home(); break;
             case ChromeAction::ZoomIn: zoom_step(1); break;
             case ChromeAction::ZoomOut: zoom_step(-1); break;
             case ChromeAction::ZoomReset: set_zoom(settings.default_zoom); break;
@@ -1880,11 +2028,11 @@ struct Browser {
         }
     }
 
-    DisplayList link_preview(int w, int h) {
+    DisplayList status_bubble(const std::string& message, int w, int h) {
         DisplayList dl;
         FontKey font;
         font.px = 13;
-        std::string text = hovered_link;
+        std::string text = message;
         int max_w = std::max(120, w / 2);
         if (renderer.measure(text, font) > max_w) {
             while (!text.empty() && renderer.measure(text + "...", font) > max_w) {
@@ -2026,7 +2174,7 @@ struct Browser {
                     open_internal("settings");
                     return true;
                 case SDLK_u: view_source(); return true;
-                case SDLK_r: load(current, false); return true;
+                case SDLK_r: reload(); return true;
                 case SDLK_l: focus_address(); return true;
                 default: break;
             }
@@ -2053,10 +2201,14 @@ struct Browser {
                     open_find();
                 }
                 return true;
-            case SDLK_F5: load(current, false); return true;
+            case SDLK_F5: reload(); return true;
             case SDLK_F6: focus_address(); return true;
             case SDLK_F11: renderer.toggle_fullscreen(); return true;
             case SDLK_ESCAPE:
+                if (nav.job && !chrome.focused()) {
+                    stop();
+                    return true;
+                }
                 if (find_bar.is_open() && !chrome.focused() && !focused_control) {
                     close_find();
                     return true;
@@ -2081,9 +2233,9 @@ struct Browser {
             marked.rects.insert(marked.rects.end(), marks.rects.begin(), marks.rects.end());
             renderer.draw_list(marked, 0, dy, page);
         }
-        if (settings.show_link_preview && !hovered_link.empty()) {
-            renderer.draw_list(link_preview(w, h), 0, 0, page);
-        }
+        std::string status = loading_status();
+        if (status.empty() && settings.show_link_preview) status = hovered_link;
+        if (!status.empty()) renderer.draw_list(status_bubble(status, w, h), 0, 0, page);
         if (find_bar.is_open()) {
             renderer.draw_list(find_bar.build(w, find_current, (int)find_matches.size(), renderer), 0, 0, page);
         }
@@ -2178,6 +2330,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     SDL_StopTextInput();
+    g_wake_event = SDL_RegisterEvents(1);
     browser.start_images();
 
     if (use_extensions) {
@@ -2203,6 +2356,7 @@ int main(int argc, char* argv[]) {
 
     browser.load(url, false);
     if (!screenshot.empty()) {
+        browser.wait_for_navigation(30000);
         for (int round = 0; round < 3 && browser.images.pending() > 0; round++) {
             browser.images.wait(8000);
             browser.images_arrived();  // may lay out and ask for more images
@@ -2305,7 +2459,7 @@ int main(int argc, char* argv[]) {
                         case SDLK_END: browser.scroll_by(browser.display_list.height); break;
                         case SDLK_BACKSPACE: browser.back(); break;
                         case SDLK_LEFT: if (alt) browser.back(); break;
-                        case SDLK_r: case SDLK_F5: browser.load(browser.current, false); break;
+                        case SDLK_r: case SDLK_F5: browser.reload(); break;  
                         case SDLK_q: running = false; break;
                         default: break;
                     }
@@ -2313,8 +2467,11 @@ int main(int argc, char* argv[]) {
                 }
 
                 default:
-                    if (event.type != 0 && event.type == browser.images.event_type()) browser.images_arrived();
-                    break;
+                    if (event.type != 0 && event.type == browser.images.event_type()) {
+                        browser.images_arrived();
+                    } else if (event.type == g_wake_event) {
+                        browser.poll_navigation();
+                    }                    break;
             }
             have_event = SDL_PollEvent(&event) == 1;
         }

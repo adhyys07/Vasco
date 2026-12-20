@@ -20,11 +20,18 @@
 #include <string>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
+
+#include "net/cache.h"
+#include "net/decode.h"
+#include "net/profile.h"
 
 #ifdef _WIN32
 #include <direct.h>
@@ -58,7 +65,10 @@ const char* kBuiltInPage = R"HTML(<!DOCTYPE html>
 )HTML";
 
 constexpr int kTimeoutSeconds = 10;
-constexpr size_t kMaxResponseBytes = 20 * 1024 * 1024;
+constexpr size_t kMaxResponseBytes = 256u * 1024 * 1024;
+constexpr size_t kMaxHeaderBytes = 256 * 1024;
+constexpr size_t kMaxIdleConnections = 12;
+constexpr int kIdleSeconds = 30;
 
 #ifdef _WIN32
 using socket_t = SOCKET;
@@ -220,26 +230,10 @@ bool send_all(Connection& conn, const std::string& data) {
     return true;
 }
 
-bool receive_all(Connection& conn, std::string& out, std::string& err) {
-    char buffer[16384];
-    while (true) {
-        int n = conn.ssl ? SSL_read(conn.ssl, buffer, (int)sizeof(buffer))
-                         : recv(conn.sock, buffer, (int)sizeof(buffer), 0);
-        if (n > 0) {
-            out.append(buffer, (size_t)n);
-            if (out.size() > kMaxResponseBytes) {
-                err = "response too large";
-                return false;
-            }
-            continue;
-        }
-        if (n == 0 && !conn.ssl) return true;
-        if (conn.ssl && SSL_get_error(conn.ssl, n) == SSL_ERROR_ZERO_RETURN) return true;
-        if (!out.empty()) return true;
-        err = "no response from the server";
-        return false;
-    }
-}
+thread_local HttpProgress* t_progress = nullptr;
+thread_local bool t_revalidate = false;
+
+bool cancelled() { return t_progress && t_progress->cancel.load(); }
 
 std::string to_lower(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
@@ -253,67 +247,206 @@ std::string trim(const std::string& s) {
     return s.substr(start, end - start + 1);
 }
 
-std::string decode_chunked(const std::string& in) {
-    std::string out;
-    size_t pos = 0;
-    while (pos < in.size()) {
-        size_t line_end = in.find("\r\n", pos);
-        if (line_end == std::string::npos) break;
-        size_t size = std::strtoul(in.substr(pos, line_end - pos).c_str(), nullptr, 16);
-        pos = line_end + 2;
-        if (size == 0 || pos >= in.size()) break;
-        out.append(in, pos, size);
-        pos += size + 2;
-    }
-    return out;
+std::string header_of(const HttpResponse& r, const char* name) {
+    auto it = r.headers.find(name);
+    return it == r.headers.end() ? "" : it->second;
 }
 
-bool parse_response(const std::string& raw, HttpResponse& out, std::string& err) {
-    size_t header_end = raw.find("\r\n\r\n");
-    size_t separator = 4;
-    if (header_end == std::string::npos) {
-        header_end = raw.find("\n\n");
-        separator = 2;
+// Buffered reads from one connection, so a kept-alive socket can be read up to exactly one response.
+class Reader {
+public:
+    explicit Reader(Connection& conn) : conn_(conn) {}
+
+    bool received_any() const { return received_; }
+    size_t buffered() const { return buf_.size() - pos_; }
+    const std::string& error() const { return error_; }
+
+    bool line(std::string& out) {
+        size_t from = pos_;
+        while (true) {
+            size_t nl = buf_.find('\n', from);
+            if (nl != std::string::npos) {
+                out.assign(buf_, pos_, nl - pos_);
+                if (!out.empty() && out.back() == '\r') out.pop_back();
+                pos_ = nl + 1;
+                compact();
+                return true;
+            }
+            from = buf_.size();
+            if (buf_.size() - pos_ > kMaxHeaderBytes) {
+                error_ = "response header too large";
+                return false;
+            }
+            if (!more()) return false;
+        }
     }
-    if (header_end == std::string::npos) {
-        err = "malformed response from the server";
+
+    bool read(size_t n, std::string& out) {
+        while (n > 0) {
+            if (buffered() == 0 && !more()) return false;
+            size_t take = std::min(n, buffered());
+            out.append(buf_, pos_, take);
+            pos_ += take;
+            n -= take;
+            compact();
+        }
+        return true;
+    }
+
+    bool read_to_end(std::string& out) {
+        while (true) {
+            out.append(buf_, pos_, std::string::npos);
+            buf_.clear();
+            pos_ = 0;
+            if (out.size() > kMaxResponseBytes) {
+                error_ = "response too large";
+                return false;
+            }
+            if (!more()) return !cancelled();
+        }
+    }
+
+private:
+    bool more() {
+        if (eof_ || cancelled()) return false;
+        char chunk[16384];
+        int n = conn_.ssl ? SSL_read(conn_.ssl, chunk, (int)sizeof(chunk))
+                          : recv(conn_.sock, chunk, (int)sizeof(chunk), 0);
+        if (n > 0) {
+            buf_.append(chunk, (size_t)n);
+            received_ = true;
+            if (t_progress) t_progress->received += n;
+            return true;
+        }
+        eof_ = true;
         return false;
     }
 
-    std::string head = raw.substr(0, header_end);
-    size_t line_end = head.find('\n');
-    std::string status_line = trim(head.substr(0, line_end));
-    size_t space = status_line.find(' ');
-    if (status_line.compare(0, 5, "HTTP/") != 0 || space == std::string::npos) {
-        err = "malformed status line: " + status_line;
-        return false;
+    void compact() {
+        if (pos_ > 65536 && pos_ * 2 > buf_.size()) {
+            buf_.erase(0, pos_);
+            pos_ = 0;
+        }
     }
-    out.status = std::atoi(status_line.c_str() + space + 1);
 
-    size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 1;
-    while (pos < head.size()) {
-        size_t end = head.find('\n', pos);
-        if (end == std::string::npos) end = head.size();
-        std::string line = head.substr(pos, end - pos);
-        size_t colon = line.find(':');
-        if (colon != std::string::npos) {
+    Connection& conn_;
+    std::string buf_;
+    size_t pos_ = 0;
+    bool received_ = false;
+    bool eof_ = false;
+    std::string error_;
+};
+
+bool read_response(Connection& conn, const std::string& method, HttpResponse& out, bool& reusable,
+                   bool& received_any, std::string& err) {
+    Reader in(conn);
+    reusable = false;
+    received_any = false;
+    std::string status_line;
+    while (true) {
+        out = HttpResponse{};
+        do {
+            if (!in.line(status_line)) {
+                received_any = in.received_any();
+                if (!in.error().empty()) {
+                    err = in.error();
+                } else {
+                    err = in.received_any() ? "malformed response from the server" : "no response from the server";
+                }
+                return false;
+            }
+        } while (trim(status_line).empty());
+        received_any = true;
+        status_line = trim(status_line);
+        size_t space = status_line.find(' ');
+        if (status_line.compare(0, 5, "HTTP/") != 0 || space == std::string::npos) {
+            err = "malformed status line: " + status_line;
+            return false;
+        }
+        out.status = std::atoi(status_line.c_str() + space + 1);
+        std::string line;
+        while (true) {
+            if (!in.line(line)) {
+                err = in.error().empty() ? "malformed response from the server" : in.error();
+                return false;
+            }
+            if (trim(line).empty()) break;
+            size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
             std::string key = to_lower(trim(line.substr(0, colon)));
             std::string value = trim(line.substr(colon + 1));
             if (key == "set-cookie") out.set_cookies.push_back(value);
             out.headers[key] = value;
         }
-        pos = end + 1;
+        if (out.status >= 100 && out.status < 200) continue;
+        break;
     }
 
-    out.body = raw.substr(header_end + separator);
-    auto te = out.headers.find("transfer-encoding");
-    if (te != out.headers.end() && to_lower(te->second).find("chunked") != std::string::npos) {
-        out.body = decode_chunked(out.body);
+    std::string connection = to_lower(header_of(out, "connection"));
+    bool keep_alive = status_line.compare(0, 8, "HTTP/1.0") == 0
+                          ? connection.find("keep-alive") != std::string::npos
+                          : connection.find("close") == std::string::npos;
+    bool complete = true;
+    std::string length_text = header_of(out, "content-length");
+    if (method == "HEAD" || out.status == 204 || out.status == 304) {
+    } else if (to_lower(header_of(out, "transfer-encoding")).find("chunked") != std::string::npos) {
+        while (true) {
+            std::string size_line;
+            if (!in.line(size_line)) {
+                complete = false;
+                break;
+            }
+            unsigned long long size = std::strtoull(size_line.c_str(), nullptr, 16);
+            if (size == 0) {
+                std::string trailer;
+                while (in.line(trailer) && !trailer.empty()) {
+                }
+                break;
+            }
+            if (out.body.size() + size > kMaxResponseBytes) {
+                err = "response too large";
+                return false;
+            }
+            std::string crlf;
+            if (!in.read((size_t)size, out.body) || !in.line(crlf)) {
+                complete = false;
+                break;
+            }
+        }
+    } else if (!length_text.empty()) {
+        long long length = std::max(0LL, std::atoll(length_text.c_str()));
+        if ((unsigned long long)length > kMaxResponseBytes) {
+            err = "response too large";
+            return false;
+        }
+        if (t_progress) t_progress->total = length;
+        out.body.reserve((size_t)length);
+        if (!in.read((size_t)length, out.body)) complete = false;
     } else {
-        auto cl = out.headers.find("content-length");
-        if (cl != out.headers.end()) {
-            size_t length = std::strtoul(cl->second.c_str(), nullptr, 10);
-            if (out.body.size() > length) out.body.resize(length);
+        if (!in.read_to_end(out.body)) {
+            err = in.error().empty() ? "the download was stopped" : in.error();
+            return false;
+        }
+        keep_alive = false;
+    }
+    if (cancelled()) {
+        err = "cancelled";
+        return false;
+    }
+    if (!in.error().empty()) {
+        err = in.error();
+        return false;
+    }
+    reusable = keep_alive && complete && in.buffered() == 0;
+
+    std::string encoding = header_of(out, "content-encoding");
+    if (!encoding.empty() && !out.body.empty()) {
+        std::string decode_err;
+        if (decode_content(encoding, out.body, decode_err)) {
+            out.headers.erase("content-encoding");
+            out.headers.erase("content-length");
+        } else {
+            std::printf("%s\n", decode_err.c_str());
         }
     }
     return true;
@@ -329,22 +462,9 @@ struct Cookie {
     long long expires = 0;  // Unix time; 0 = session cookie, forgotten when Vasco closes
 };
 
-// Persistent cookies live in %APPDATA%\Vasco\cookies.txt (~/.vasco/cookies.txt elsewhere), so a
-// site sees the same browser after a restart instead of a brand-new client every time.
 std::string cookie_file_path() {
-#ifdef _WIN32
-    const char* base = std::getenv("APPDATA");
-    if (!base || !*base) return "";
-    std::string dir = std::string(base) + "\\Vasco";
-    _mkdir(dir.c_str());
-    return dir + "\\cookies.txt";
-#else
-    const char* home = std::getenv("HOME");
-    if (!home || !*home) return "";
-    std::string dir = std::string(home) + "/.vasco";
-    mkdir(dir.c_str(), 0700);
-    return dir + "/cookies.txt";
-#endif
+    if (private_mode()) return "";
+    return profile_path("cookies.txt");
 }
 
 // One cookie per line: domain, host-only, path, secure, expires, name, value (tab separated).
@@ -593,19 +713,67 @@ const std::string& user_agent() {
     return ua;
 }
 
+struct IdleConnection {
+    std::string key;
+    std::unique_ptr<Connection> conn;
+    std::chrono::steady_clock::time_point since;
+};
+
+std::mutex idle_mutex() {
+    static auto* m = new std::mutex;
+    return *m;
+}
+
+std::vector<IdleConnection>& idle_pool() {
+    static auto* pool = new std::vector<IdleConnection>;
+    return *pool;
+}
+
+std::string connection_key(const Url& url) {
+    return url.scheme + "://" + url.host + ":" + std::to_string(url.port);
+}
+
+std::unique_ptr<Connection> take_idle(const std::string& key) {
+    std::lock_guard<std::mutex> lock(idle_mutex());
+    auto& pool = idle_pool();
+    auto now = std::chrono::steady_clock::now();
+    std::unique_ptr<Connection> found;
+    for (size_t i = pool.size(); i-- > 0;) {
+        bool expired = now - pool[i].since > std::chrono::seconds(kIdleSeconds);
+        if (!found && !expired && pool[i].key == key) {
+            found = std::move(pool[i].conn);
+            pool.erase(pool.begin() + (long)i);
+        } else if (expired) {
+            pool.erase(pool.begin() + (long)i);
+        }
+    }
+    return found;
+}
+
+void keep_idle(const std::string& key, std::unique_ptr<Connection> conn) {
+    std::lock_guard<std::mutex> lock(idle_mutex());
+    auto& pool = idle_pool();
+    pool.push_back(IdleConnection{key, std::move(conn), std::chrono::steady_clock::now()});
+    while (pool.size() > kMaxIdleConnections) pool.erase(pool.begin());
+}
+
+std::unique_ptr<Connection> open_connection(const Url& url, std::string& err) {
+    auto conn = std::make_unique<Connection>();
+    conn->sock = connect_to(url.host, url.port, err);
+    if (conn->sock == kBadSocket) return nullptr;
+    set_timeouts(conn->sock);
+    if (url.scheme == "https" && !start_tls(*conn, url.host, err)) return nullptr;
+    return conn;
+}
+
+using HeaderList = std::vector<std::pair<std::string, std::string>>;
+
 bool fetch_once(const std::string& method, const Url& url, const std::string& body,
-                const std::string& content_type, const Url* referer, HttpResponse& out,
-                std::string& err) {
+                const std::string& content_type, const Url* referer, const HeaderList& extra,
+                HttpResponse& out, std::string& err) {
     if (!init_sockets(err)) return false;
 
-    Connection conn;
-    conn.sock = connect_to(url.host, url.port, err);
-    if (conn.sock == kBadSocket) return false;
-    set_timeouts(conn.sock);
-
     bool secure = url.scheme == "https";
-    if (secure && !start_tls(conn, url.host, err)) return false;
-
     std::string host = url.host;
     if (url.port != (secure ? 443 : 80)) host += ":" + std::to_string(url.port);
     std::string request = method + " " + url.path + " HTTP/1.1\r\n"
@@ -613,7 +781,7 @@ bool fetch_once(const std::string& method, const Url& url, const std::string& bo
                           "User-Agent: " + user_agent() + "\r\n"
                           "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
                           "Accept-Language: en-US,en;q=0.9\r\n"
-                          "Accept-Encoding: identity\r\n";
+                          "Accept-Encoding: gzip, deflate, br\r\n";
     std::string cookies = cookie_header(url);
     if (!cookies.empty()) request += "Cookie: " + cookies + "\r\n";
     if (referer && referer->scheme != "about") {
@@ -624,20 +792,85 @@ bool fetch_once(const std::string& method, const Url& url, const std::string& bo
         request += "Content-Type: " + content_type + "\r\n";
         request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     }
-    request += "Connection: close\r\n\r\n";
+    for (const auto& h : extra) request += h.first + ": " + h.second + "\r\n";
+    request += "Connection: keep-alive\r\n\r\n";
     request += body;
 
-    std::string raw;
-    if (!send_all(conn, request) || !receive_all(conn, raw, err)) {
-        if (err.empty()) err = "connection to " + url.host + " failed";
+    std::string key = connection_key(url);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        std::unique_ptr<Connection> conn;
+        if (attempt == 0) conn = take_idle(key);
+        bool reused = conn != nullptr;
+        if (!conn) {
+            conn = open_connection(url, err);
+            if (!conn) return false;
+        }
+        if (t_progress) {
+            t_progress->received = 0;
+            t_progress->total = -1;
+        }
+        bool reusable = false;
+        bool received_any = false;
+        std::string read_err;
+        if (send_all(*conn, request) && read_response(*conn, method, out, reusable, received_any, read_err)) {
+            for (const std::string& set_cookie : out.set_cookies) store_cookie(url, set_cookie);
+            if (reusable) keep_idle(key, std::move(conn));
+            return true;
+        }
+        if (cancelled()) {
+            err = "cancelled";
+            return false;
+        }
+        // A kept-alive connection the server already closed: try once more on a new one.
+        if (reused && !received_any) continue;
+        err = read_err.empty() ? "connection to " + url.host + " failed" : read_err;
         return false;
     }
+    err = "connection to " + url.host + " failed";
+    return false;
+}
 
-    out = HttpResponse{};
-    if (!parse_response(raw, out, err)) return false;
-    for (const std::string& set_cookie : out.set_cookies) store_cookie(url, set_cookie);
+bool fetch_cached(const std::string& method, const Url& url, const std::string& body,
+                  const std::string& content_type, const Url* referer, HttpResponse& out,
+                  std::string& err) {
+    std::string key = cache_key(url.to_string());
+    if (method != "GET") {
+        bool ok = fetch_once(method, url, body, content_type, referer, {}, out, err);
+        if (ok && out.status < 400) cache_remove(key);
+        return ok;
+    }
+    CacheEntry entry;
+    bool have = cache_lookup(key, entry);
+    if (have && entry.fresh() && !t_revalidate) {
+        out = entry.response();
+        return true;
+    }
+    HeaderList extra;
+    if (have && !entry.etag.empty()) extra.push_back({"If-None-Match", entry.etag});
+    if (have && !entry.last_modified.empty()) extra.push_back({"If-Modified-Since", entry.last_modified});
+    if (!fetch_once("GET", url, "", "", referer, extra, out, err)) {
+        if (have && !cancelled()) {
+            std::printf("network error (%s), using the cached copy of %s\n", err.c_str(), key.c_str());
+            out = entry.response();
+            err.clear();
+            return true;
+        }
+        return false;
+    }
+    if (out.status == 304 && have) {
+        CacheEntry renewed;
+        out = cache_refresh(key, out, renewed) ? renewed.response() : entry.response();
+        return true;
+    }
+    if (out.status == 200) {
+        cache_store(key, out);
+    } else if (have) {
+        cache_remove(key);
+    }
     return true;
 }
+
+
 
 bool http_request(std::string method, const Url& url, std::string body,
                   const std::string& content_type, const Url* referer, HttpResponse& out,
@@ -660,7 +893,7 @@ bool http_request(std::string method, const Url& url, std::string body,
             return false;
         }
 
-        if (!fetch_once(method, current, body, content_type, referer, out, err)) return false;
+        if (!fetch_cached(method, current, body, content_type, referer, out, err)) return false;
 
         auto location = out.headers.find("location");
         if (out.status >= 300 && out.status < 400 && location != out.headers.end()) {
@@ -693,6 +926,10 @@ bool http_post(const Url& url, const std::string& body, const std::string& conte
     return http_request("POST", url, body, content_type, &referer, out, final_url, err,
                         max_redirects);
 }
+
+void http_set_thread_progress(HttpProgress* progress) { t_progress = progress; }
+
+void http_set_thread_revalidate(bool revalidate) { t_revalidate = revalidate; }
 
 void clear_cookies() {
     std::lock_guard<std::mutex> lock(cookie_mutex());

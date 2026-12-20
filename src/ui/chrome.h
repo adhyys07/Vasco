@@ -39,6 +39,8 @@ public:
     }
     void set_bookmarked(bool bookmarked) { bookmarked_ = bookmarked; }
     void set_show_home(bool show) { show_home_ = show; }
+    void set_loading(bool loading) { loading_ = loading; }
+    bool loading() const { return loading_; }
 
     bool focused() const { return focused_; }
     const std::string& text() const { return text_; }
@@ -96,6 +98,7 @@ private:
     bool can_go_forward_ = false;
     bool bookmarked_ = false;
     bool show_home_ = true;
+    bool loading_ = false;
     int zoom_ = 100;
     int default_zoom_ = 100;
     bool menu_open_ = false;

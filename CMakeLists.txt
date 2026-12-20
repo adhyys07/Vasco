@@ -13,6 +13,9 @@ add_executable(minibrowser
 
   src/net/url.cpp
   src/net/http.cpp
+  src/net/decode.cpp
+  src/net/cache.cpp
+  src/net/profile.cpp
 
   src/dom/dom.cpp
   src/dom/html.cpp
@@ -104,6 +107,24 @@ endif()
 
 find_package(ZLIB REQUIRED)
 target_link_libraries(minibrowser PRIVATE ZLIB::ZLIB)
+
+if(PkgConfig_FOUND)
+  pkg_check_modules(BROTLIPC QUIET libbrotlidec)
+endif()
+if(BROTLIPC_FOUND)
+  message(STATUS "brotli ${BROTLIPC_VERSION} (pkg-config)")
+  target_include_directories(minibrowser PRIVATE ${BROTLIPC_INCLUDE_DIRS})
+  target_link_directories(minibrowser PRIVATE ${BROTLIPC_LIBRARY_DIRS})
+  target_link_libraries(minibrowser PRIVATE ${BROTLIPC_LIBRARIES})
+else()
+  find_library(BROTLIDEC_LIBRARY NAMES brotlidec)
+  find_path(BROTLI_INCLUDE_DIR NAMES brotli/decode.h)
+  if(NOT BROTLIDEC_LIBRARY OR NOT BROTLI_INCLUDE_DIR)
+    message(FATAL_ERROR "brotli not found. In an MSYS2 shell run: pacman -S mingw-w64-x86_64-brotli")
+  endif()
+  target_include_directories(minibrowser PRIVATE ${BROTLI_INCLUDE_DIR})
+  target_link_libraries(minibrowser PRIVATE ${BROTLIDEC_LIBRARY})
+endif()
 if(PkgConfig_FOUND)
   pkg_check_modules(IMGPC QUIET SDL2_image)
 endif()

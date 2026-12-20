@@ -482,7 +482,7 @@ DisplayList Chrome::build(int width, FontMetrics& metrics) {
     };
     button(back_, kBackGlyph, Part::Back, can_go_back_);
     button(forward_, kForwardGlyph, Part::Forward, can_go_forward_);
-    button(reload_, "Reload", Part::Reload, true);
+    button(reload_, loading_ ? "Stop" : "Reload", Part::Reload, true);
     if (show_home_) button(home_, kHomeGlyph, Part::Home, true);
     button(go_, "Go", Part::Go, true);
     if (menu_open_) push_rect(dl, menu_, kButtonPressedBg);

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -49,6 +50,14 @@ struct RectCmd {
     bool repeat_x = false;
     bool repeat_y = false;
     int layer = 0;
+    int rx[4] = {0, 0, 0, 0};
+    int ry[4] = {0, 0, 0, 0};
+    int ring[4] = {0, 0, 0, 0};
+    uint32_t ring_color[4] = {0, 0, 0, 0};
+    std::shared_ptr<const Gradient> gradient;
+    int shadow = 0;
+    int shadow_dx = 0, shadow_dy = 0, blur = 0, spread = 0;
+    bool rounded() const { return rx[0] > 0 || rx[1] > 0 || rx[2] > 0 || rx[3] > 0; }
 };
 
 struct Rect {
@@ -98,4 +107,4 @@ using ImageMap = std::unordered_map<const Node*, NodeImages>;
 
 DisplayList layout_document(const Node* document, const StyleMap& styles, int viewport_width,
                             FontMetrics& metrics, const Node* focused = nullptr,
-                            const ImageMap* images = nullptr);
+                            const ImageMap* images = nullptr, int viewport_height = 0);

@@ -719,7 +719,7 @@ struct IdleConnection {
     std::chrono::steady_clock::time_point since;
 };
 
-std::mutex idle_mutex() {
+std::mutex& idle_mutex() {
     static auto* m = new std::mutex;
     return *m;
 }

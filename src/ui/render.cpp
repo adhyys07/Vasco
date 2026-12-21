@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <tuple>
@@ -220,6 +221,237 @@ SDL_SystemCursor system_cursor(Cursor cursor) {
 
 }
 
+namespace {
+
+constexpr float kShapePi = 3.14159265f;
+
+Uint32 argb(float a, uint32_t rgb) {
+    int alpha = (int)std::lround(std::clamp(a, 0.0f, 1.0f) * 255.0f);
+    return ((Uint32)alpha << 24) | (rgb & 0xFFFFFFu);
+}
+
+void fit_radii(const int in_x[4], const int in_y[4], int w, int h, float rx[4], float ry[4]) {
+    float k = 1;
+    auto limit = [&k](float sum, int side) {
+        if (sum > side && sum > 0) k = std::min(k, side / sum);
+    };
+    limit((float)std::max(0, in_x[0]) + std::max(0, in_x[1]), w);
+    limit((float)std::max(0, in_x[3]) + std::max(0, in_x[2]), w);
+    limit((float)std::max(0, in_y[0]) + std::max(0, in_y[3]), h);
+    limit((float)std::max(0, in_y[1]) + std::max(0, in_y[2]), h);
+    for (int i = 0; i < 4; i++) {
+        rx[i] = std::max(0, in_x[i]) * k;
+        ry[i] = std::max(0, in_y[i]) * k;
+        if (rx[i] <= 0 || ry[i] <= 0) rx[i] = ry[i] = 0;
+    }
+}
+
+std::string radii_key(const float rx[4], const float ry[4]) {
+    std::string k;
+    for (int i = 0; i < 4; i++) {
+        k += std::to_string((int)std::lround(rx[i] * 4)) + "," + std::to_string((int)std::lround(ry[i] * 4)) + ";";
+    }
+    return k;
+}
+
+bool inside_rounded(float x, float y, float w, float h, const float rx[4], const float ry[4]) {
+    if (x < 0 || y < 0 || x > w || y > h) return false;
+    float cx, cy, a, b;
+    if (x < rx[0] && y < ry[0]) {
+        a = rx[0]; b = ry[0]; cx = a; cy = b;
+    } else if (x > w - rx[1] && y < ry[1]) {
+        a = rx[1]; b = ry[1]; cx = w - a; cy = b;
+    } else if (x > w - rx[2] && y > h - ry[2]) {
+        a = rx[2]; b = ry[2]; cx = w - a; cy = h - b;
+    } else if (x < rx[3] && y > h - ry[3]) {
+        a = rx[3]; b = ry[3]; cx = a; cy = h - b;
+    } else {
+        return true;
+    }
+    float dx = (x - cx) / a;
+    float dy = (y - cy) / b;
+    return dx * dx + dy * dy <= 1;
+}
+
+float rounded_coverage(int px, int py, float w, float h, const float rx[4], const float ry[4]) {
+    float x0 = (float)px, y0 = (float)py, x1 = x0 + 1, y1 = y0 + 1;
+    if (x1 <= 0 || y1 <= 0 || x0 >= w || y0 >= h) return 0;
+    bool corner = (x0 < rx[0] && y0 < ry[0]) || (x1 > w - rx[1] && y0 < ry[1]) ||
+                  (x1 > w - rx[2] && y1 > h - ry[2]) || (x0 < rx[3] && y1 > h - ry[3]);
+    if (!corner) return (std::min(x1, w) - std::max(x0, 0.0f)) * (std::min(y1, h) - std::max(y0, 0.0f));
+    int hits = 0;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            if (inside_rounded(x0 + (i + 0.5f) / 4, y0 + (j + 0.5f) / 4, w, h, rx, ry)) hits++;
+        }
+    }
+    return hits / 16.0f;
+}
+
+float rounded_distance(float x, float y, float w, float h, const float rx[4], const float ry[4]) {
+    float hx = w / 2, hy = h / 2;
+    float px = x - hx, py = y - hy;
+    int corner = py < 0 ? (px < 0 ? 0 : 1) : (px < 0 ? 3 : 2);
+    float r = std::min(std::min(hx, hy), (rx[corner] + ry[corner]) / 2);
+    float qx = std::fabs(px) - hx + r;
+    float qy = std::fabs(py) - hy + r;
+    float outside = std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f));
+    return outside + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+
+
+struct GradientSampler {
+    struct Stop {
+        float t;
+        float c[4];
+    };
+    std::vector<Stop> stops;
+    bool radial = false;
+    bool repeating = false;
+    float cx = 0, cy = 0, ux = 0, uy = -1, length = 1, rx = 1, ry = 1;
+
+    static float resolve(const Length& l, float base) { return l.px + l.percent * base / 100.0f; }
+
+    GradientSampler(const Gradient& g, float w, float h) {
+        radial = g.radial;
+        repeating = g.repeating;
+        if (!radial) {
+            float theta = g.angle * kShapePi / 180.0f;
+            if (g.to_x != 0 && g.to_y != 0) theta = std::atan2(g.to_x * h, -g.to_y * w);
+            ux = std::sin(theta);
+            uy = -std::cos(theta);
+            length = std::max(0.001f, std::fabs(w * ux) + std::fabs(h * uy));
+            cx = w / 2;
+            cy = h / 2;
+        } else {
+            cx = resolve(g.at_x, w);
+            cy = resolve(g.at_y, h);
+            float sx_min = std::min(std::fabs(cx), std::fabs(w - cx));
+            float sx_max = std::max(std::fabs(cx), std::fabs(w - cx));
+            float sy_min = std::min(std::fabs(cy), std::fabs(h - cy));
+            float sy_max = std::max(std::fabs(cy), std::fabs(h - cy));
+            const float root2 = 1.41421356f;
+            switch (g.size) {
+                case 0:
+                    rx = sx_min;
+                    ry = sy_min;
+                    if (g.circle) rx = ry = std::min(sx_min, sy_min);
+                    break;
+                case 1:
+                    if (g.circle) {
+                        rx = ry = std::hypot(sx_min, sy_min);
+                    } else {
+                        rx = sx_min * root2;
+                        ry = sy_min * root2;
+                    }
+                    break;
+                case 2:
+                    rx = sx_max;
+                    ry = sy_max;
+                    if (g.circle) rx = ry = std::max(sx_max, sy_max);
+                    break;
+                case 4:
+                    rx = resolve(g.size_x, w);
+                    ry = g.circle ? rx : resolve(g.size_y, h);
+                    break;
+                default:
+                    if (g.circle) {
+                        rx = ry = std::hypot(sx_max, sy_max);
+                    } else {
+                        rx = sx_max * root2;
+                        ry = sy_max * root2;
+                    }
+                    break;
+            }
+            rx = std::max(rx, 0.001f);
+            ry = std::max(ry, 0.001f);
+            length = rx;
+        }
+
+        size_t n = g.stops.size();
+        if (n == 0) return;
+        std::vector<float> pos(n, 0);
+        std::vector<bool> known(n, false);
+        for (size_t i = 0; i < n; i++) {
+            if (g.stops[i].has_pos) {
+                pos[i] = resolve(g.stops[i].pos, length) / length;
+                known[i] = true;
+            }
+        }
+        if (!known[0]) {
+            pos[0] = 0;
+            known[0] = true;
+        }
+        if (!known[n - 1]) {
+            pos[n - 1] = 1;
+            known[n - 1] = true;
+        }
+        float highest = pos[0];
+        for (size_t i = 1; i < n; i++) {
+            if (!known[i]) continue;
+            pos[i] = std::max(pos[i], highest);
+            highest = pos[i];
+        }
+        for (size_t i = 1; i < n; i++) {
+            if (known[i]) continue;
+            size_t j = i;
+            while (!known[j]) j++;
+            float a = pos[i - 1], b = pos[j];
+            for (size_t k = i; k < j; k++) pos[k] = a + (b - a) * (float)(k - i + 1) / (float)(j - i + 1);
+            i = j;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const GradientStop& s = g.stops[i];
+            float a = std::clamp(s.alpha, 0.0f, 1.0f);
+            Stop st;
+            st.t = pos[i];
+            st.c[0] = ((s.rgb >> 16) & 0xFF) / 255.0f * a;
+            st.c[1] = ((s.rgb >> 8) & 0xFF) / 255.0f * a;
+            st.c[2] = (s.rgb & 0xFF) / 255.0f * a;
+            st.c[3] = a;
+            stops.push_back(st);
+        }
+    }
+
+    void at(float x, float y, float out[4]) const {
+        for (int c = 0; c < 4; c++) out[c] = 0;
+        if (stops.empty()) return;
+        float t;
+        if (radial) {
+            float ex = (x - cx) / rx, ey = (y - cy) / ry;
+            t = std::sqrt(ex * ex + ey * ey);
+        } else {
+            t = ((x - cx) * ux + (y - cy) * uy) / length + 0.5f;
+        }
+        float first = stops.front().t, last = stops.back().t;
+        if (repeating && last - first > 1e-4f) {
+            float span = last - first;
+            t = first + std::fmod(t - first, span);
+            if (t < first) t += span;
+        }
+        const Stop* pick = nullptr;
+        if (t <= first) pick = &stops.front();
+        if (t >= last) pick = &stops.back();
+        if (!pick) {
+            for (size_t i = 1; i < stops.size(); i++) {
+                if (t > stops[i].t) continue;
+                const Stop& a = stops[i - 1];
+                const Stop& b = stops[i];
+                float span = b.t - a.t;
+                float k = span > 1e-6f ? (t - a.t) / span : 1.0f;
+                for (int c = 0; c < 4; c++) out[c] = a.c[c] + (b.c[c] - a.c[c]) * k;
+                return;
+            }
+            pick = &stops.back();
+        }
+        for (int c = 0; c < 4; c++) out[c] = pick->c[c];
+    }
+};
+
+}  // namespace
+
+
 struct Renderer::Impl {
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
@@ -229,6 +461,7 @@ struct Renderer::Impl {
     std::map<std::tuple<size_t, int, bool, bool>, TTF_Font*> fallback_fonts;
     std::unordered_map<uint64_t, int> coverage;
     std::map<std::string, SDL_Texture*> textures;
+    std::unordered_map<std::string, SDL_Texture*> shapes;
     ImageStore* images = nullptr;
     std::unordered_map<uint64_t, SDL_Texture*> image_textures;  // by ImageStore frame key
     std::map<int, SDL_Cursor*> system_cursors;
@@ -370,6 +603,289 @@ struct Renderer::Impl {
             }
         }
         SDL_RenderSetClipRect(renderer, &clip);
+    }
+
+    void clear_shapes() {
+        for (auto& kv : shapes) {
+            if (kv.second) SDL_DestroyTexture(kv.second);
+        }
+        shapes.clear();
+    }
+
+    template <typename Paint>
+    SDL_Texture* shape(const std::string& key, int w, int h, Paint paint) {
+        auto it = shapes.find(key);
+        if (it != shapes.end()) return it->second;
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return nullptr;
+        if (shapes.size() > 400) clear_shapes();
+        SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+        if (!surface) return nullptr;
+        SDL_LockSurface(surface);
+        for (int y = 0; y < h; y++) {
+            Uint32* row = (Uint32*)((Uint8*)surface->pixels + y * surface->pitch);
+            for (int x = 0; x < w; x++) row[x] = paint(x, y);
+        }
+        SDL_UnlockSurface(surface);
+        SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer, surface);
+        SDL_FreeSurface(surface);
+        if (texture) SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+        shapes[key] = texture;
+        return texture;
+    }
+
+    // Draws a texture whose middle row/column is uniform, stretching only the middle.
+    void nine_patch(SDL_Texture* t, int tw, int th, int l, int r, int top, int bottom, const SDL_Rect& d) {
+        int sx[4] = {0, tw, tw, tw}, dx[4] = {d.x, d.x + d.w, d.x + d.w, d.x + d.w};
+        int sy[4] = {0, th, th, th}, dy[4] = {d.y, d.y + d.h, d.y + d.h, d.y + d.h};
+        int nx = 1, ny = 1;
+        if (tw != d.w) {
+            nx = 3;
+            sx[1] = l; sx[2] = tw - r; sx[3] = tw;
+            dx[1] = d.x + l; dx[2] = d.x + d.w - r; dx[3] = d.x + d.w;
+        }
+        if (th != d.h) {
+            ny = 3;
+            sy[1] = top; sy[2] = th - bottom; sy[3] = th;
+            dy[1] = d.y + top; dy[2] = d.y + d.h - bottom; dy[3] = d.y + d.h;
+        }
+        for (int j = 0; j < ny; j++) {
+            for (int i = 0; i < nx; i++) {
+                SDL_Rect src{sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j]};
+                SDL_Rect dst{dx[i], dy[j], dx[i + 1] - dx[i], dy[j + 1] - dy[j]};
+                if (src.w > 0 && src.h > 0 && dst.w > 0 && dst.h > 0) SDL_RenderCopy(renderer, t, &src, &dst);
+            }
+        }
+    }
+
+    void rounded_fill(const RectCmd& r, const SDL_Rect& d) {
+        if (r.alpha == 0 || d.w <= 0 || d.h <= 0) return;
+        float rx[4], ry[4];
+        fit_radii(r.rx, r.ry, d.w, d.h, rx, ry);
+        int left = (int)std::ceil(std::max(rx[0], rx[3]));
+        int right = (int)std::ceil(std::max(rx[1], rx[2]));
+        int top = (int)std::ceil(std::max(ry[0], ry[1]));
+        int bottom = (int)std::ceil(std::max(ry[2], ry[3]));
+        int tw = d.w > left + right + 2 ? left + right + 2 : d.w;
+        int th = d.h > top + bottom + 2 ? top + bottom + 2 : d.h;
+        std::string key = "f" + radii_key(rx, ry) + std::to_string(tw) + "x" + std::to_string(th);
+        SDL_Texture* t = shape(key, tw, th, [&](int x, int y) {
+            return argb(rounded_coverage(x, y, (float)tw, (float)th, rx, ry), 0xFFFFFF);
+        });
+        if (!t) {
+            fill(d, r.color, r.alpha, 0);
+            return;
+        }
+        SDL_SetTextureColorMod(t, (Uint8)((r.color >> 16) & 0xFF), (Uint8)((r.color >> 8) & 0xFF),
+                               (Uint8)(r.color & 0xFF));
+        SDL_SetTextureAlphaMod(t, r.alpha);
+        nine_patch(t, tw, th, left, right, top, bottom, d);
+    }
+
+    void rounded_ring(const RectCmd& r, const SDL_Rect& d) {
+        if (r.alpha == 0 || d.w <= 0 || d.h <= 0) return;
+        float rx[4], ry[4];
+        fit_radii(r.rx, r.ry, d.w, d.h, rx, ry);
+        const int bt = r.ring[0], br = r.ring[1], bb = r.ring[2], bl = r.ring[3];
+        const int side_x[4] = {bl, br, br, bl};
+        const int side_y[4] = {bt, bt, bb, bb};
+        float irx[4], iry[4];
+        for (int i = 0; i < 4; i++) {
+            irx[i] = std::max(0.0f, rx[i] - side_x[i]);
+            iry[i] = std::max(0.0f, ry[i] - side_y[i]);
+            if (irx[i] <= 0 || iry[i] <= 0) irx[i] = iry[i] = 0;
+        }
+        int left = std::max((int)std::ceil(std::max(rx[0], rx[3])), bl);
+        int right = std::max((int)std::ceil(std::max(rx[1], rx[2])), br);
+        int top = std::max((int)std::ceil(std::max(ry[0], ry[1])), bt);
+        int bottom = std::max((int)std::ceil(std::max(ry[2], ry[3])), bb);
+        int tw = d.w > left + right + 2 ? left + right + 2 : d.w;
+        int th = d.h > top + bottom + 2 ? top + bottom + 2 : d.h;
+        std::string key = "r" + radii_key(rx, ry) + std::to_string(tw) + "x" + std::to_string(th);
+        for (int i = 0; i < 4; i++) key += "|" + std::to_string(r.ring[i]) + ":" + std::to_string(r.ring_color[i]);
+        SDL_Texture* t = shape(key, tw, th, [&](int x, int y) {
+            float outer = rounded_coverage(x, y, (float)tw, (float)th, rx, ry);
+            if (outer <= 0) return (Uint32)0;
+            float inner = rounded_coverage(x - bl, y - bt, (float)(tw - bl - br), (float)(th - bt - bb), irx, iry);
+            float c = outer - inner;
+            if (c <= 0) return (Uint32)0;
+            float px = x + 0.5f, py = y + 0.5f;
+            int hs = px < tw / 2.0f ? 3 : 1;
+            int vs = py < th / 2.0f ? 0 : 2;
+            float hd = hs == 3 ? px : tw - px;
+            float vd = vs == 0 ? py : th - py;
+            float hw = (float)r.ring[hs], vw = (float)r.ring[vs];
+            int side = hw <= 0 ? vs : (vw <= 0 ? hs : (vd / vw < hd / hw ? vs : hs));
+            uint32_t colour = r.ring_color[side];
+            if ((colour >> 24) != 0) return (Uint32)0;
+            return argb(c, colour);
+        });
+        if (!t) return;
+        SDL_SetTextureColorMod(t, 255, 255, 255);
+        SDL_SetTextureAlphaMod(t, r.alpha);
+        nine_patch(t, tw, th, left, right, top, bottom, d);
+    }
+
+    void draw_gradient(const RectCmd& r, const SDL_Rect& d) {
+        if (!r.gradient || r.alpha == 0 || d.w <= 0 || d.h <= 0) return;
+        float rx[4], ry[4];
+        fit_radii(r.rx, r.ry, d.w, d.h, rx, ry);
+        bool rounded = r.rounded();
+        int tw = std::min(d.w, 1024), th = std::min(d.h, 1024);
+        float sx = (float)d.w / tw, sy = (float)d.h / th;
+        std::string key = "g" + r.gradient->key + "|" + std::to_string(d.w) + "x" + std::to_string(d.h) +
+                          radii_key(rx, ry);
+        GradientSampler sampler(*r.gradient, (float)d.w, (float)d.h);
+        SDL_Texture* t = shape(key, tw, th, [&](int x, int y) {
+            float c[4];
+            sampler.at((x + 0.5f) * sx, (y + 0.5f) * sy, c);
+            float cover = rounded ? rounded_coverage((int)(x * sx), (int)(y * sy), (float)d.w, (float)d.h, rx, ry) : 1.0f;
+            float a = c[3] * cover;
+            if (a <= 0.002f || c[3] <= 0) return (Uint32)0;
+            uint32_t rgb = ((uint32_t)std::lround(std::clamp(c[0] / c[3], 0.0f, 1.0f) * 255) << 16) |
+                           ((uint32_t)std::lround(std::clamp(c[1] / c[3], 0.0f, 1.0f) * 255) << 8) |
+                           (uint32_t)std::lround(std::clamp(c[2] / c[3], 0.0f, 1.0f) * 255);
+            return argb(a, rgb);
+        });
+        if (!t) return;
+        SDL_SetTextureColorMod(t, 255, 255, 255);
+        SDL_SetTextureAlphaMod(t, r.alpha);
+        if (r.angle != 0) {
+            SDL_RenderCopyEx(renderer, t, nullptr, &d, r.angle, nullptr, SDL_FLIP_NONE);
+        } else {
+            SDL_RenderCopy(renderer, t, nullptr, &d);
+        }
+    }
+
+    void draw_shadow(const RectCmd& r, int ox, int oy) {
+        if (r.alpha == 0) return;
+        float blur = (float)std::max(0, r.blur);
+        float sigma = blur / 2;
+        float scale = sigma > 0 ? 1.0f / (sigma * 1.41421356f) : 0;
+        int pad = (int)std::ceil(blur * 1.5f);
+        SDL_Texture* t = nullptr;
+        SDL_Rect dest;
+        int tw = 0, th = 0, left = 0, right = 0, top = 0, bottom = 0;
+
+        if (r.shadow == 1) {
+            int W = r.w + 2 * r.spread, H = r.h + 2 * r.spread;
+            if (W <= 0 || H <= 0) return;
+            int gx[4], gy[4];
+            for (int i = 0; i < 4; i++) {
+                gx[i] = r.rx[i] > 0 ? std::max(0, r.rx[i] + r.spread) : 0;
+                gy[i] = r.ry[i] > 0 ? std::max(0, r.ry[i] + r.spread) : 0;
+            }
+            float rx[4], ry[4];
+            fit_radii(gx, gy, W, H, rx, ry);
+            left = 2 * pad + (int)std::ceil(std::max(rx[0], rx[3]));
+            right = 2 * pad + (int)std::ceil(std::max(rx[1], rx[2]));
+            top = 2 * pad + (int)std::ceil(std::max(ry[0], ry[1]));
+            bottom = 2 * pad + (int)std::ceil(std::max(ry[2], ry[3]));
+            int fw = W + 2 * pad, fh = H + 2 * pad;
+            tw = fw > left + right + 2 ? left + right + 2 : fw;
+            th = fh > top + bottom + 2 ? top + bottom + 2 : fh;
+            float bw = (float)(tw - 2 * pad), bh = (float)(th - 2 * pad);
+            std::string key = "s" + std::to_string(tw) + "x" + std::to_string(th) + "b" + std::to_string(r.blur) +
+                              radii_key(rx, ry);
+            t = shape(key, tw, th, [&](int x, int y) {
+                float c;
+                if (sigma <= 0) {
+                    c = rounded_coverage(x - pad, y - pad, bw, bh, rx, ry);
+                } else {
+                    c = 0.5f * std::erfc(rounded_distance(x + 0.5f - pad, y + 0.5f - pad, bw, bh, rx, ry) * scale);
+                }
+                return argb(c, 0xFFFFFF);
+            });
+            dest = SDL_Rect{r.x + ox + r.shadow_dx - r.spread - pad, r.y + oy + r.shadow_dy - r.spread - pad, fw, fh};
+        } else {
+            if (r.w <= 0 || r.h <= 0) return;
+            float rx[4], ry[4];
+            fit_radii(r.rx, r.ry, r.w, r.h, rx, ry);
+            int hole_x[4], hole_y[4];
+            for (int i = 0; i < 4; i++) {
+                hole_x[i] = r.rx[i] > 0 ? std::max(0, r.rx[i] - r.spread) : 0;
+                hole_y[i] = r.ry[i] > 0 ? std::max(0, r.ry[i] - r.spread) : 0;
+            }
+            float hrx[4], hry[4];
+            fit_radii(hole_x, hole_y, std::max(1, r.w - 2 * r.spread), std::max(1, r.h - 2 * r.spread), hrx, hry);
+            int mx = std::abs(r.shadow_dx) + std::abs(r.spread) + 2 * pad;
+            int my = std::abs(r.shadow_dy) + std::abs(r.spread) + 2 * pad;
+            left = mx + (int)std::ceil(std::max(std::max(rx[0], rx[3]), std::max(hrx[0], hrx[3])));
+            right = mx + (int)std::ceil(std::max(std::max(rx[1], rx[2]), std::max(hrx[1], hrx[2])));
+            top = my + (int)std::ceil(std::max(std::max(ry[0], ry[1]), std::max(hry[0], hry[1])));
+            bottom = my + (int)std::ceil(std::max(std::max(ry[2], ry[3]), std::max(hry[2], hry[3])));
+            tw = r.w > left + right + 2 ? left + right + 2 : r.w;
+            th = r.h > top + bottom + 2 ? top + bottom + 2 : r.h;
+            float hx = (float)(r.shadow_dx + r.spread), hy = (float)(r.shadow_dy + r.spread);
+            float hw = (float)(tw - 2 * r.spread), hh = (float)(th - 2 * r.spread);
+            std::string key = "n" + std::to_string(tw) + "x" + std::to_string(th) + "|" + std::to_string(r.shadow_dx) +
+                              "," + std::to_string(r.shadow_dy) + "," + std::to_string(r.spread) + "," +
+                              std::to_string(r.blur) + radii_key(rx, ry) + radii_key(hrx, hry);
+            t = shape(key, tw, th, [&](int x, int y) {
+                float box = rounded_coverage(x, y, (float)tw, (float)th, rx, ry);
+                if (box <= 0) return (Uint32)0;
+                float hole = 0;
+                if (hw > 0 && hh > 0) {
+                    if (sigma <= 0) {
+                        hole = rounded_coverage(x - (int)hx, y - (int)hy, hw, hh, hrx, hry);
+                    } else {
+                        hole = 0.5f * std::erfc(rounded_distance(x + 0.5f - hx, y + 0.5f - hy, hw, hh, hrx, hry) * scale);
+                    }
+                }
+                return argb(box * (1 - hole), 0xFFFFFF);
+            });
+            dest = SDL_Rect{r.x + ox, r.y + oy, r.w, r.h};
+        }
+        if (!t) return;
+        SDL_SetTextureColorMod(t, (Uint8)((r.color >> 16) & 0xFF), (Uint8)((r.color >> 8) & 0xFF),
+                               (Uint8)(r.color & 0xFF));
+        SDL_SetTextureAlphaMod(t, r.alpha);
+        nine_patch(t, tw, th, left, right, top, bottom, dest);
+    }
+
+    void masked_image(const RectCmd& r, int ox, int oy, const SDL_Rect& clip) {
+        if (!images || r.alpha == 0 || r.w <= 0 || r.h <= 0 || r.tile_w <= 0 || r.tile_h <= 0) return;
+        if (r.w > 2048 || r.h > 2048) {
+            draw_image(r, ox, oy, clip);
+            return;
+        }
+        ImageStore::FrameRef frame = images->frame(r.image, r.tile_w, r.tile_h);
+        if (!frame.surface) return;
+        float rx[4], ry[4];
+        fit_radii(r.rx, r.ry, r.w, r.h, rx, ry);
+        int offx = r.x - r.tile_x, offy = r.y - r.tile_y;
+        std::string key = "i" + std::to_string(frame.key) + "|" + std::to_string(r.w) + "x" + std::to_string(r.h) +
+                          "|" + std::to_string(offx) + "," + std::to_string(offy) + "|" + std::to_string(r.tile_w) +
+                          "x" + std::to_string(r.tile_h) + (r.repeat_x ? "X" : "") + (r.repeat_y ? "Y" : "") +
+                          radii_key(rx, ry);
+        SDL_Texture* t = nullptr;
+        auto it = shapes.find(key);
+        if (it != shapes.end()) {
+            t = it->second;
+        } else {
+            SDL_Surface* src = SDL_ConvertSurfaceFormat(frame.surface, SDL_PIXELFORMAT_ARGB8888, 0);
+            if (!src) return;
+            SDL_LockSurface(src);
+            t = shape(key, r.w, r.h, [&](int x, int y) {
+                float c = rounded_coverage(x, y, (float)r.w, (float)r.h, rx, ry);
+                if (c <= 0) return (Uint32)0;
+                int u = x + offx, v = y + offy;
+                if (r.repeat_x) u = ((u % r.tile_w) + r.tile_w) % r.tile_w;
+                if (r.repeat_y) v = ((v % r.tile_h) + r.tile_h) % r.tile_h;
+                if (u < 0 || v < 0 || u >= r.tile_w || v >= r.tile_h) return (Uint32)0;
+                int su = (int)((long long)u * src->w / r.tile_w);
+                int sv = (int)((long long)v * src->h / r.tile_h);
+                Uint32 p = ((Uint32*)((Uint8*)src->pixels + sv * src->pitch))[su];
+                Uint32 a = (Uint32)std::lround(((p >> 24) & 0xFF) * c);
+                return (a << 24) | (p & 0xFFFFFFu);
+            });
+            SDL_UnlockSurface(src);
+            SDL_FreeSurface(src);
+        }
+        if (!t) return;
+        SDL_SetTextureColorMod(t, 255, 255, 255);
+        SDL_SetTextureAlphaMod(t, r.alpha);
+        SDL_Rect dest{r.x + ox, r.y + oy, r.w, r.h};
+        SDL_RenderCopy(renderer, t, nullptr, &dest);
     }
 
     TTF_Font* font_for(const FontKey& key) {
@@ -612,6 +1128,7 @@ bool Renderer::init(int width, int height, std::string& err) {
 void Renderer::shutdown() {
     if (!impl_) return;
 
+    impl_->clear_shapes();
     impl_->clear_textures();
     impl_->clear_image_textures();
     if (SDL_WasInit(SDL_INIT_VIDEO)) impl_->free_cursors();
@@ -685,9 +1202,22 @@ void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& cl
     auto draw_rect = [&](const RectCmd& r) {
         SDL_Rect dest{r.x + dx, r.y + dy, r.w, r.h};
         int reach = r.angle != 0 ? std::max(r.w, r.h) : 0;  // a turned box can reach past its rectangle
+        if (r.shadow == 1) reach = std::max(reach, std::abs(r.shadow_dy) + std::abs(r.spread) + r.blur * 2);
         if (dest.y + dest.h + reach < clip.y || dest.y - reach > clip.y + clip.h) return;
         if (r.image >= 0) {
-            impl_->draw_image(r, dx, dy, clip_rect);
+            if (r.rounded() && r.angle == 0) {
+                impl_->masked_image(r, dx, dy, clip_rect);
+            } else {
+                impl_->draw_image(r, dx, dy, clip_rect);
+            }
+        } else if (r.shadow != 0) {
+            impl_->draw_shadow(r, dx, dy);
+        } else if (r.gradient) {
+            impl_->draw_gradient(r, dest);
+        } else if (r.ring[0] > 0 || r.ring[1] > 0 || r.ring[2] > 0 || r.ring[3] > 0) {
+            impl_->rounded_ring(r, dest);
+        } else if (r.rounded() && r.angle == 0) {
+            impl_->rounded_fill(r, dest);
         } else {
             impl_->fill(dest, r.color, r.alpha, r.angle);
         }

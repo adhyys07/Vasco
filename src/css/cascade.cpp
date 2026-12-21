@@ -933,6 +933,7 @@ void expand(const std::string& raw_prop, const std::string& value,
             }
         }
         std::string image = "none", repeat = "repeat", position = "0% 0%", size = "auto";
+        bool settled = false;
         for (const std::string& layer : layers) {
             std::string layer_image, layer_repeat, layer_position, layer_size;
             bool after_slash = false;
@@ -944,7 +945,7 @@ void expand(const std::string& raw_prop, const std::string& value,
                 if (t == "/") {
                     after_slash = true;
                 } else if (starts_with(t, "url(") || starts_with(t, "image-set(") ||
-                           starts_with(t, "-webkit-image-set(")) {
+                           starts_with(t, "-webkit-image-set(") || t.find("gradient(") != std::string::npos) {
                     layer_image = token;
                 } else if (t == "repeat" || t == "repeat-x" || t == "repeat-y" || t == "no-repeat" ||
                            t == "space" || t == "round") {
@@ -958,11 +959,12 @@ void expand(const std::string& raw_prop, const std::string& value,
                 }
             }
             if (layer_image.empty()) continue;
-            image = layer_image;
-            if (!layer_repeat.empty()) repeat = layer_repeat;
-            if (!layer_position.empty()) position = layer_position;
-            if (!layer_size.empty()) size = layer_size;
-            break;
+            image = image == "none" ? layer_image : image + ", " + layer_image;
+            if (settled) continue;
+            repeat = layer_repeat.empty() ? "repeat" : layer_repeat;
+            position = layer_position.empty() ? "0% 0%" : layer_position;
+            size = layer_size.empty() ? "auto" : layer_size;
+            settled = to_lower(layer_image).find("gradient(") == std::string::npos;
         }
         out["background-color"] = color;
         out["background-image"] = image;
@@ -1101,6 +1103,17 @@ void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& 
     } else if (p == "background-color") {
         d.has_background = s.has_background;
         d.background = s.background;
+    } else if (p == "background-image") {
+        d.background_image.url = s.background_image.url;
+        d.gradient = s.gradient;
+        d.gradient_on_top = s.gradient_on_top;
+    } else if (p == "box-shadow" || p == "-webkit-box-shadow") {
+        d.shadows = s.shadows;
+    } else if (p.find("radius") != std::string::npos) {
+        for (int i = 0; i < 4; i++) {
+            d.radius_x[i] = s.radius_x[i];
+            d.radius_y[i] = s.radius_y[i];
+        }
     } else if (p == "font-size") {
         d.font_px = s.font_px;
     } else if (p == "font-weight") {
@@ -1526,6 +1539,355 @@ bool parse_factor(const std::string& raw, float& out) {
     }
     out = (float)n;
     return true;
+}
+
+bool parse_color_alpha(const std::string& raw, uint32_t current, uint32_t& rgb, float& alpha) {
+    std::string v = to_lower(trim(raw));
+    alpha = 1;
+    bool transparent = false;
+    if (v == "transparent") {
+        rgb = 0;
+        alpha = 0;
+        return true;
+    }
+    if (!v.empty() && v[0] == '#' && (v.size() == 5 || v.size() == 9)) {
+        for (size_t i = 1; i < v.size(); i++) {
+            if (!std::isxdigit((unsigned char)v[i])) return false;
+        }
+        if (v.size() == 5) {
+            alpha = (float)(std::strtoul(v.substr(4, 1).c_str(), nullptr, 16) * 17 / 255.0);
+            v = v.substr(0, 4);
+        } else {
+            alpha = (float)(std::strtoul(v.substr(7, 2).c_str(), nullptr, 16) / 255.0);
+            v = v.substr(0, 7);
+        }
+        return parse_color(v, current, rgb, transparent);
+    }
+    size_t paren = v.find('(');
+    if (paren != std::string::npos && v.back() == ')') {
+        std::string fn = trim(v.substr(0, paren));
+        if (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla") {
+            std::string args = v.substr(paren + 1, v.size() - paren - 2);
+            for (char& c : args) {
+                if (c == ',' || c == '/') c = ' ';
+            }
+            std::vector<std::string> parts = split_top_level(args, ' ');
+            if (parts.size() < 3) return false;
+            if (parts.size() >= 4) {
+                double a = 1;
+                if (!parse_alpha(parts[3], a)) return false;
+                alpha = (float)a;
+            }
+            std::string base = fn.substr(0, 3) + "(" + parts[0] + " " + parts[1] + " " + parts[2] + ")";
+            return parse_color(base, current, rgb, transparent);
+        }
+    }
+    if (!parse_color(v, current, rgb, transparent)) return false;
+    if (transparent) alpha = 0;
+    return true;
+}
+
+bool parse_position_pair(const std::vector<std::string>& words, const LengthContext& ctx, Length& x, Length& y) {
+    x = Length();
+    x.percent = 50;
+    y = x;
+    if (words.empty() || words.size() > 2) return false;
+    bool set_x = false;
+    for (size_t k = 0; k < words.size(); k++) {
+        const std::string& w = words[k];
+        Length len;
+        Length p;
+        if (w == "left" || w == "top") {
+            p.percent = 0;
+        } else if (w == "right" || w == "bottom") {
+            p.percent = 100;
+        } else if (w == "center") {
+            p.percent = 50;
+        } else if (parse_length(w, ctx, len, false)) {
+            if (k == 0) {
+                x = len;
+                set_x = true;
+            } else {
+                y = len;
+            }
+            continue;
+        } else {
+            return false;
+        }
+        bool horizontal = w == "left" || w == "right" || (w == "center" && !set_x);
+        if (horizontal) {
+            x = p;
+            set_x = true;
+        } else {
+            y = p;
+        }
+    }
+    return true;
+}
+
+bool parse_linear_direction(const std::string& raw, bool legacy, Gradient& g) {
+    std::string t = to_lower(trim(raw));
+    float deg = 0;
+    if (parse_angle(t, deg)) {
+        g.angle = legacy ? 90 - deg : deg;
+        return true;
+    }
+    std::vector<std::string> words = split_top_level(t, ' ');
+    bool to = !words.empty() && words[0] == "to";
+    if (to) {
+        words.erase(words.begin());
+    } else if (!legacy) {
+        return false;
+    }
+    if (words.empty() || words.size() > 2) return false;
+    int x = 0, y = 0;
+    for (const std::string& w : words) {
+        if (w == "left") x = -1;
+        else if (w == "right") x = 1;
+        else if (w == "top") y = -1;
+        else if (w == "bottom") y = 1;
+        else if (w != "center") return false;
+    }
+    if (!to) {
+        x = -x;
+        y = -y;
+    }
+    if (x != 0 && y != 0) {
+        g.to_x = x;
+        g.to_y = y;
+        return true;
+    }
+    if (y < 0) g.angle = 0;
+    else if (x > 0) g.angle = 90;
+    else if (y > 0) g.angle = 180;
+    else if (x < 0) g.angle = 270;
+    else return false;
+    return true;
+}
+
+bool parse_radial_shape(const std::string& raw, const LengthContext& ctx, Gradient& g) {
+    std::vector<std::string> words = split_top_level(to_lower(trim(raw)), ' ');
+    std::vector<Length> sizes;
+    bool explicit_shape = false;
+    size_t i = 0;
+    for (; i < words.size(); i++) {
+        const std::string& w = words[i];
+        Length len;
+        if (w == "at") break;
+        if (w == "circle") {
+            g.circle = true;
+            explicit_shape = true;
+        } else if (w == "ellipse") {
+            g.circle = false;
+            explicit_shape = true;
+        } else if (w == "closest-side" || w == "contain") {
+            g.size = 0;
+        } else if (w == "closest-corner") {
+            g.size = 1;
+        } else if (w == "farthest-side") {
+            g.size = 2;
+        } else if (w == "farthest-corner" || w == "cover") {
+            g.size = 3;
+        } else if (parse_length(w, ctx, len, false)) {
+            sizes.push_back(len);
+        } else {
+            return false;
+        }
+    }
+    if (sizes.size() == 1) {
+        g.size = 4;
+        g.size_x = g.size_y = sizes[0];
+        if (!explicit_shape) g.circle = true;
+    } else if (sizes.size() >= 2) {
+        g.size = 4;
+        g.size_x = sizes[0];
+        g.size_y = sizes[1];
+        g.circle = false;
+    }
+    if (i < words.size()) {
+        std::vector<std::string> rest(words.begin() + (long)i + 1, words.end());
+        if (!parse_position_pair(rest, ctx, g.at_x, g.at_y)) return false;
+    }
+    return true;
+}
+
+bool parse_gradient(const std::string& raw, uint32_t current, const LengthContext& ctx, Gradient& g) {
+    std::string v = trim(raw);
+    std::string l = to_lower(v);
+    g = Gradient();
+    g.at_x.percent = 50;
+    g.at_y.percent = 50;
+    bool legacy = false;
+    for (const char* prefix : {"-webkit-", "-moz-", "-o-", "-ms-"}) {
+        if (starts_with(l, prefix)) {
+            size_t n = std::string(prefix).size();
+            l = l.substr(n);
+            v = v.substr(n);
+            legacy = true;
+            break;
+        }
+    }
+    if (starts_with(l, "repeating-")) {
+        g.repeating = true;
+        l = l.substr(10);
+        v = v.substr(10);
+    }
+    if (starts_with(l, "radial-gradient(")) {
+        g.radial = true;
+    } else if (!starts_with(l, "linear-gradient(")) {
+        return false;
+    }
+    size_t open = l.find('(');
+    size_t close = matching_paren(l, open);
+    if (close == std::string::npos) return false;
+    std::vector<std::string> args = split_top_level(v.substr(open + 1, close - open - 1), ',');
+    if (args.empty()) return false;
+
+    size_t first = 0;
+    uint32_t probe = 0;
+    float probe_alpha = 1;
+    std::vector<std::string> head = split_top_level(args[0], ' ');
+    if (!head.empty() && !parse_color_alpha(head[0], current, probe, probe_alpha)) {
+        bool ok = g.radial ? parse_radial_shape(args[0], ctx, g) : parse_linear_direction(args[0], legacy, g);
+        first = 1;
+        if (!ok && g.radial && legacy) {
+            ok = parse_position_pair(split_top_level(to_lower(args[0]), ' '), ctx, g.at_x, g.at_y);
+            if (ok && args.size() > 1) {
+                std::vector<std::string> next = split_top_level(args[1], ' ');
+                if (!next.empty() && !parse_color_alpha(next[0], current, probe, probe_alpha) &&
+                    parse_radial_shape(args[1], ctx, g)) {
+                    first = 2;
+                }
+            }
+        }
+        if (!ok) return false;
+    }
+
+    for (size_t i = first; i < args.size(); i++) {
+        std::vector<std::string> parts = split_top_level(args[i], ' ');
+        if (parts.empty()) continue;
+        GradientStop stop;
+        if (!parse_color_alpha(parts[0], current, stop.rgb, stop.alpha)) {
+            if (parts.size() >= 2 && parse_color_alpha(parts.back(), current, stop.rgb, stop.alpha)) {
+                std::string colour = parts.back();
+                parts.pop_back();
+                parts.insert(parts.begin(), colour);
+            } else {
+                Length hint;
+                if (parts.size() == 1 && parse_length(parts[0], ctx, hint, false)) continue;
+                return false;
+            }
+        }
+        Length p1, p2;
+        bool has1 = parts.size() >= 2 && parse_length(parts[1], ctx, p1, false);
+        bool has2 = parts.size() >= 3 && parse_length(parts[2], ctx, p2, false);
+        stop.has_pos = has1;
+        stop.pos = p1;
+        g.stops.push_back(stop);
+        if (has1 && has2) {
+            stop.pos = p2;
+            g.stops.push_back(stop);
+        }
+    }
+    if (g.stops.empty()) return false;
+    if (g.stops.size() == 1) g.stops.push_back(g.stops[0]);
+    g.key = to_lower(trim(raw)) + "|" + std::to_string(current) + "|" + std::to_string((int)ctx.font_px);
+    return true;
+}
+
+void set_gradient(const std::string& raw, uint32_t current, const LengthContext& ctx, ComputedStyle& s) {
+    s.gradient.reset();
+    s.gradient_on_top = false;
+    int index = 0, url_index = -1, gradient_index = -1;
+    for (const std::string& layer : split_top_level(raw, ',')) {
+        std::string l = to_lower(trim(layer));
+        bool picture = l.find("url(") != std::string::npos || l.find("image-set(") != std::string::npos;
+        if (picture && url_index < 0) url_index = index;
+        if (!picture && !s.gradient && l.find("gradient(") != std::string::npos) {
+            auto g = std::make_shared<Gradient>();
+            if (parse_gradient(layer, current, ctx, *g)) {
+                s.gradient = g;
+                gradient_index = index;
+            }
+        }
+        index++;
+    }
+    s.gradient_on_top = s.gradient && url_index >= 0 && gradient_index < url_index;
+}
+
+bool parse_box_shadow(const std::string& raw, uint32_t current, const LengthContext& ctx,
+                      std::vector<BoxShadow>& out) {
+    out.clear();
+    for (const std::string& layer : split_top_level(raw, ',')) {
+        BoxShadow sh;
+        sh.rgb = current;
+        int lengths[4] = {0, 0, 0, 0};
+        int count = 0;
+        for (const std::string& token : split_top_level(layer, ' ')) {
+            std::string t = to_lower(token);
+            Length len;
+            if (t == "inset") {
+                sh.inset = true;
+            } else if (count < 4 && parse_length(t, ctx, len, false) && len.percent == 0) {
+                lengths[count++] = len.resolve(0);
+            } else if (!parse_color_alpha(token, current, sh.rgb, sh.alpha)) {
+                return false;
+            }
+        }
+        if (count < 2) return false;
+        sh.dx = lengths[0];
+        sh.dy = lengths[1];
+        sh.blur = std::max(0, lengths[2]);
+        sh.spread = lengths[3];
+        if (sh.alpha > 0 && out.size() < 8) out.push_back(sh);
+    }
+    return true;
+}
+
+bool parse_radius_values(const std::string& raw, const LengthContext& ctx, std::vector<Length>& out) {
+    out.clear();
+    for (const std::string& t : split_top_level(raw, ' ')) {
+        Length l;
+        if (!parse_length(t, ctx, l, false)) return false;
+        out.push_back(l);
+    }
+    return !out.empty() && out.size() <= 4;
+}
+
+void expand_corners(const std::vector<Length>& v, Length out[4]) {
+    out[0] = v[0];
+    out[1] = v.size() > 1 ? v[1] : v[0];
+    out[2] = v.size() > 2 ? v[2] : v[0];
+    out[3] = v.size() > 3 ? v[3] : out[1];
+}
+
+bool parse_border_radius(const std::string& raw, const LengthContext& ctx, ComputedStyle& s) {
+    std::vector<std::string> halves = split_top_level(trim(raw), '/');
+    if (halves.empty() || halves.size() > 2) return false;
+    std::vector<Length> hx, hy;
+    if (!parse_radius_values(halves[0], ctx, hx)) return false;
+    if (halves.size() == 2) {
+        if (!parse_radius_values(halves[1], ctx, hy)) return false;
+    } else {
+        hy = hx;
+    }
+    expand_corners(hx, s.radius_x);
+    expand_corners(hy, s.radius_y);
+    return true;
+}
+
+int radius_corner(const std::string& prop) {
+    static const char* const names[4][3] = {
+        {"border-top-left-radius", "border-start-start-radius", "-webkit-border-top-left-radius"},
+        {"border-top-right-radius", "border-start-end-radius", "-webkit-border-top-right-radius"},
+        {"border-bottom-right-radius", "border-end-end-radius", "-webkit-border-bottom-right-radius"},
+        {"border-bottom-left-radius", "border-end-start-radius", "-webkit-border-bottom-left-radius"}};
+    for (int i = 0; i < 4; i++) {
+        for (const char* n : names[i]) {
+            if (prop == n) return i;
+        }
+    }
+    return -1;
 }
 
 void parse_transform(const std::string& v, const LengthContext& ctx, Transform& out) {
@@ -2166,8 +2528,31 @@ private:
             parse_transform(v, ctx, s.transform);
         } else if (prop == "cursor") {
             parse_cursor(trim(raw), s);
+        } else if (prop == "border-radius" || prop == "-webkit-border-radius" || prop == "-moz-border-radius") {
+            parse_border_radius(v, ctx, s);
+        } else if (radius_corner(prop) >= 0) {
+            std::vector<Length> pair;
+            if (parse_radius_values(v, ctx, pair) && pair.size() <= 2) {
+                int i = radius_corner(prop);
+                s.radius_x[i] = pair[0];
+                s.radius_y[i] = pair.size() > 1 ? pair[1] : pair[0];
+            }
+        } else if (prop == "box-shadow" || prop == "-webkit-box-shadow") {
+            if (v == "none") {
+                s.shadows.reset();
+            } else {
+                auto list = std::make_shared<std::vector<BoxShadow>>();
+                if (parse_box_shadow(trim(raw), s.color, ctx, *list)) {
+                    if (list->empty()) {
+                        s.shadows.reset();
+                    } else {
+                        s.shadows = list;
+                    }
+                }
+            }
         } else if (prop == "background-image") {
             s.background_image.url = v == "none" ? "" : first_url(trim(raw));
+            set_gradient(trim(raw), s.color, ctx, s);
         } else if (prop == "background-repeat") {
             parse_background_repeat(v, s.background_image);
         } else if (prop == "background-size") {
@@ -2193,6 +2578,12 @@ private:
         for (int i = 0; i < 4; i++) {
             s.border_width[i] = s.border_none[i] ? 0 : s.border_width_raw[i];
             if (!s.border_color_set[i]) s.border_color[i] = s.color;
+        }
+        s.rounded = false;
+        for (int i = 0; i < 4; i++) {
+            bool has_x = s.radius_x[i].px > 0 || s.radius_x[i].percent > 0;
+            bool has_y = s.radius_y[i].px > 0 || s.radius_y[i].percent > 0;
+            if (has_x && has_y) s.rounded = true;
         }
 
         bool out_of_flow = s.position == Position::Absolute || s.position == Position::Fixed;

@@ -470,6 +470,15 @@ DisplayList scale_list(const DisplayList& in, int zoom) {
             r.tile_w = tw;
             r.tile_h = th;
         }
+        for (int i = 0; i < 4; i++) {
+            r.rx[i] = at(r.rx[i]);
+            r.ry[i] = at(r.ry[i]);
+            if (r.ring[i] > 0) r.ring[i] = std::max(1, at(r.ring[i]));
+        }
+        r.shadow_dx = at(r.shadow_dx);
+        r.shadow_dy = at(r.shadow_dy);
+        r.blur = at(r.blur);
+        r.spread = at(r.spread);
         out.rects.push_back(r);
     }
     out.texts.reserve(in.texts.size());
@@ -645,6 +654,7 @@ void start_fetch(const std::shared_ptr<FetchJob>& job) {
             SDL_PushEvent(&e);
         }
     }).detach();
+}
 
 std::string format_bytes(long long n) {
     char buf[32];
@@ -1396,7 +1406,7 @@ struct Browser {
         } else {
             refresh_image_refs();
         }
-        display_list = layout_document(document.get(), styles, w, renderer, focused_control, &image_map);
+        display_list = layout_document(document.get(), styles, w, renderer, focused_control, &image_map, h);
         layout_generation++;
         if (find_bar.is_open()) refresh_find(false);
         clamp_scroll();

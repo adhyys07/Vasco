@@ -69,6 +69,38 @@ struct BackgroundImage {
 
 enum class ObjectFit { Fill, Contain, Cover, None, ScaleDown };
 
+struct GradientStop
+{
+    uint32_t rgb = 0;
+    float alpha = 1;
+    bool has_pos = false;
+    Length pos;
+};
+
+struct Gradient
+{
+    bool radial = false;
+    bool repeating = false;
+    float angle = 180;
+    int to_x = 0, to_y = 0;
+    bool circle = false;
+    int size = 3;
+    Length size_x, size_y;
+    Length at_x, at_y;
+    std::vector<GradientStop> stops;
+    std::string key;
+};
+
+struct BoxShadow
+{
+   int dx = 0, dy = 0, blur = 0, spread = 0;
+   uint32_t rgb = 0;
+   float alpha = 1;
+   bool inset = false;
+};
+
+
+
 struct MotionSpec {
     std::string animation_name, animation_duration, animation_timing, animation_delay,
         animation_iterations, animation_direction, animation_fill, animation_play_state;
@@ -145,6 +177,12 @@ struct ComputedStyle {
     int cursor_hot_x = 0;
     int cursor_hot_y = 0;
     BackgroundImage background_image;
+    std::shared_ptr<const Gradient> gradient;
+    bool gradient_on_top = false;
+    Length radius_x[4];
+    Length radius_y[4];
+    bool rounded = false;
+    std::shared_ptr<const std::vector<BoxShadow>> shadows;
     ObjectFit object_fit = ObjectFit::Fill;
     std::shared_ptr<const MotionSpec> motion;
 

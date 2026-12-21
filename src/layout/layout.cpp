@@ -170,9 +170,87 @@ RectCmd make_rect(int x, int y, int w, int h, uint32_t color, const Node* node =
     return r;
 }
 
+struct Radii {
+    int rx[4] = {0, 0, 0, 0};
+    int ry[4] = {0, 0, 0, 0};
+    bool any() const { return rx[0] > 0 || rx[1] > 0 || rx[2] > 0 || rx[3] > 0; }
+};
+
+Radii resolve_radii(const ComputedStyle& s, int w, int h) {
+    Radii r;
+    if (!s.rounded || w <= 0 || h <= 0) return r;
+    double fx[4], fy[4];
+    for (int i = 0; i < 4; i++) {
+        fx[i] = std::max(0.0, (double)s.radius_x[i].px + s.radius_x[i].percent * w / 100.0);
+        fy[i] = std::max(0.0, (double)s.radius_y[i].px + s.radius_y[i].percent * h / 100.0);
+        if (fx[i] <= 0 || fy[i] <= 0) fx[i] = fy[i] = 0;
+    }
+    double k = 1;
+    auto limit = [&k](double sum, int side) {
+        if (sum > side && sum > 0) k = std::min(k, side / sum);
+    };
+    limit(fx[0] + fx[1], w);
+    limit(fx[3] + fx[2], w);
+    limit(fy[0] + fy[3], h);
+    limit(fy[1] + fy[2], h);
+    for (int i = 0; i < 4; i++) {
+        r.rx[i] = (int)std::floor(fx[i] * k);
+        r.ry[i] = (int)std::floor(fy[i] * k);
+        if (r.rx[i] <= 0 || r.ry[i] <= 0) r.rx[i] = r.ry[i] = 0;
+    }
+    return r;
+}
+
+Radii inset_radii(const Radii& r, int top, int right, int bottom, int left) {
+    Radii o;
+    const int sx[4] = {left, right, right, left};
+    const int sy[4] = {top, top, bottom, bottom};
+    for (int i = 0; i < 4; i++) {
+        o.rx[i] = std::max(0, r.rx[i] - sx[i]);
+        o.ry[i] = std::max(0, r.ry[i] - sy[i]);
+        if (o.rx[i] == 0 || o.ry[i] == 0) o.rx[i] = o.ry[i] = 0;
+    }
+    return o;
+}
+
+void round_rect(RectCmd& rc, const Radii& r) {
+    for (int i = 0; i < 4; i++) {
+        rc.rx[i] = r.rx[i];
+        rc.ry[i] = r.ry[i];
+    }
+}
+
+RectCmd shadow_rect(const BoxShadow& sh, int x, int y, int w, int h, const Radii& radii, const Node* node) {
+    RectCmd r = make_rect(x, y, w, h, sh.rgb, node);
+    r.alpha = (uint8_t)std::lround(std::clamp(sh.alpha, 0.0f, 1.0f) * 255.0f);
+    r.shadow = sh.inset ? 2 : 1;
+    r.shadow_dx = sh.dx;
+    r.shadow_dy = sh.dy;
+    r.blur = sh.blur;
+    r.spread = sh.spread;
+    round_rect(r, radii);
+    return r;
+}
+
 void border_rects(const ComputedStyle& s, const BoxMetrics& m, int x, int y, int w, int h,
                   std::vector<RectCmd>& out, const Node* node = nullptr) {
     if (!s.visible) return;
+    if (s.rounded) {
+        Radii radii = resolve_radii(s, w, h);
+        if (radii.any()) {
+            RectCmd ring = make_rect(x, y, w, h, s.border_color[0], node);
+            bool any = false;
+            for (int i = 0; i < 4; i++) {
+                ring.ring[i] = m.border[i];
+                ring.ring_color[i] = s.border_visible[i] ? (s.border_color[i] & 0xFFFFFFu) : 0x01000000u;
+                if (m.border[i] > 0 && s.border_visible[i]) any = true;
+            }
+            if (!any) return;
+            round_rect(ring, radii);
+            out.push_back(ring);
+            return;
+        }
+    }
     if (m.border[0] > 0 && s.border_visible[0]) {
         out.push_back(make_rect(x, y, w, m.border[0], s.border_color[0], node));
     }
@@ -319,7 +397,7 @@ int fixed_content_height(const ComputedStyle& s, const BoxMetrics& m) {
 
 struct BlockFrame {
     int saved_left = 0, saved_right = 0;
-    int saved_pos_left = 0, saved_pos_right = 0, saved_pos_top = 0;
+    int saved_pos_left = 0, saved_pos_right = 0, saved_pos_top = 0, saved_pos_frame = 0;
     float saved_alpha = 1;
     TextAlign saved_align = TextAlign::Left;
     bool saved_center = false;
@@ -351,11 +429,14 @@ public:
           view_left_(left),
           view_right_(std::max(right, left + 1)) {}
 
+    void set_view_height(int h) { view_height_ = h; }
+
     DisplayList run_document(const Node* document) {
         if (!document) return std::move(dl_);
         pick_canvas(document);
         visit(document, Inline{});
         flush_line();
+        settle_anchors(0, view_height_ > 0 ? view_height_ : y_ + pending_space_);
         dl_.height = std::max(y_ + pending_space_, emit_positioned());
         return std::move(dl_);
     }
@@ -382,6 +463,16 @@ private:
     float alpha_ = 1;
     int next_layer_ = 1;
     std::vector<std::pair<int, LineBox>> positioned_;
+    struct Anchor {
+        size_t index = 0;
+        int frame = 0;
+        int top = 0;
+        Length bottom;
+    };
+    std::vector<Anchor> anchors_;
+    int view_height_ = 0;
+    int pos_frame_ = 0;
+    int frame_counter_ = 0;
     int y_ = 0;
     int pending_space_ = 0;
     bool space_pending_ = false;
@@ -520,6 +611,7 @@ private:
         f.saved_pos_left = pos_left_;
         f.saved_pos_right = pos_right_;
         f.saved_pos_top = pos_top_;
+        f.saved_pos_frame = pos_frame_;
         f.saved_alpha = alpha_;
         alpha_ *= std::max(0.0f, s.opacity);
         f.style = &s;
@@ -560,8 +652,8 @@ private:
             }
         }
 
-        f.boxed = s.has_background || !s.background_image.url.empty() || m.border[0] > 0 ||
-                  m.border[2] > 0 || m.padding[0] > 0 || m.padding[2] > 0;
+        f.boxed = s.has_background || !s.background_image.url.empty() || s.gradient || s.shadows ||
+                  m.border[0] > 0 || m.border[2] > 0 || m.padding[0] > 0 || m.padding[2] > 0;
         f.draw_bg = s.has_background && s.visible && node != canvas_node_;
         if (sized) {
             int natural_x = left_ + std::max(0, m.margin[3]);
@@ -598,6 +690,7 @@ private:
             pos_left_ = x + m.border[3];
             pos_right_ = x + box_w - m.border[1];
             pos_top_ = f.top + m.border[0];
+            pos_frame_ = ++frame_counter_;
         }
         return f;
     }
@@ -615,20 +708,13 @@ private:
             if (min_h >= 0) y_ = std::max(y_, f.content_top + min_h);
             y_ += m.padding[2] + m.border[2];
             int h = y_ - f.top;
-            size_t at = f.rect_index;
-            if (f.draw_bg) {
-                dl_.rects.insert(dl_.rects.begin() + (long)at, make_rect(f.x, f.top, f.w, h, s.background, f.node));
-                at++;
-            }
-            RectCmd picture;
-            if (background_image_rect(f.node, s, f.x, f.top, f.w, h, picture)) {
-                dl_.rects.insert(dl_.rects.begin() + (long)at, picture);
-            }
+            paint_background(f.node, s, f.x, f.top, f.w, h, f.draw_bg, dl_.rects, f.rect_index);
             border_rects(s, m, f.x, f.top, f.w, h, dl_.rects, f.node);
         } else if (min_h > 0 && y_ < f.content_top + min_h) {
             y_ = f.content_top + min_h;
             pending_space_ = 0;
         }
+        if (s.position != Position::Static) settle_anchors(pos_frame_, f.boxed ? y_ - m.border[2] : y_);
         apply_effects(s, f.x, f.top, f.w, std::max(0, y_ - f.top), dl_.rects, f.rect_mark, dl_.texts,
                       f.text_mark, dl_.widgets, f.widget_mark);
         int dx = 0, dy = 0;
@@ -648,6 +734,7 @@ private:
         pos_left_ = f.saved_pos_left;
         pos_right_ = f.saved_pos_right;
         pos_top_ = f.saved_pos_top;
+        pos_frame_ = f.saved_pos_frame;
         alpha_ = f.saved_alpha;
         cursor_x_ = left_;
         pending_space_ = std::max(pending_space_, std::max(0, m.margin[2]));
@@ -672,10 +759,12 @@ private:
                                          int width) {
         auto child = std::make_unique<LayoutEngine>(styles_, metrics_, focused_, 0, width, depth_ + 1, images_);
         child->lists_ = lists_;
+        child->view_height_ = view_height_;
         child->align_ = s.text_align;
         child->center_blocks_ = s.center_blocks;
         for (const auto& c : node->children) child->visit(c.get(), in);
         child->flush_line();
+        if (s.position != Position::Static) child->settle_anchors(0, child->content_height());
         child->emit_positioned();
         next_layer_ = std::max(next_layer_, child->next_layer_);
         return child;
@@ -761,11 +850,7 @@ private:
         b.box.h = mt + box_h + mb;
         b.ascent = child.first_baseline_ >= 0 ? cy + child.first_baseline_ : b.box.h;
 
-        if (s.has_background && s.visible) {
-            b.rects.push_back(make_rect(ox, mt, box_w, box_h, s.background, node));
-        }
-        RectCmd picture;
-        if (background_image_rect(node, s, ox, mt, box_w, box_h, picture)) b.rects.push_back(picture);
+        paint_background(node, s, ox, mt, box_w, box_h, true, b.rects, b.rects.size());
         for (RectCmd r : child.dl_.rects) {
             r.x += cx;
             r.y += cy;
@@ -870,6 +955,10 @@ private:
             b.box.x = static_x;
         }
         b.box.y = s.top_len.is_auto() ? y_ + pending_space_ : cb_top + s.top_len.resolve(0);
+        bool from_bottom = s.top_len.is_auto() && !s.bottom_len.is_auto();
+        if (from_bottom && fixed && view_height_ > 0) {
+            b.box.y = view_height_ - s.bottom_len.resolve(view_height_) - b.box.h;
+        }
 
         if (alpha_ < 1) {
             for (RectCmd& rc : b.rects) rc.alpha = (uint8_t)std::lround(rc.alpha * alpha_);
@@ -878,6 +967,7 @@ private:
         if (s.z_index < 0) {
             emit_box(b);
         } else {
+            if (from_bottom && !fixed) anchors_.push_back(Anchor{positioned_.size(), pos_frame_, cb_top, s.bottom_len});
             positioned_.emplace_back(s.z_index, std::move(b));
         }
     }
@@ -898,7 +988,67 @@ private:
             emit_box(b);
         }
         positioned_.clear();
+        anchors_.clear();
         return bottom;
+    }
+
+    void settle_anchors(int frame, int bottom_edge) {
+        for (size_t i = 0; i < anchors_.size();) {
+            const Anchor& a = anchors_[i];
+            if (a.frame != frame || a.index >= positioned_.size()) {
+                i++;
+                continue;
+            }
+            LineBox& b = positioned_[a.index].second;
+            b.box.y = bottom_edge - a.bottom.resolve(std::max(0, bottom_edge - a.top)) - b.box.h;
+            anchors_.erase(anchors_.begin() + (long)i);
+        }
+    }
+
+    void paint_background(const Node* node, const ComputedStyle& s, int x, int y, int w, int h, bool color,
+                          std::vector<RectCmd>& out, size_t at) const {
+        if (!s.visible || w <= 0 || h <= 0) return;
+        std::vector<RectCmd> layers;
+        Radii radii = resolve_radii(s, w, h);
+        if (s.shadows) {
+            for (auto it = s.shadows->rbegin(); it != s.shadows->rend(); ++it) {
+                if (!it->inset) layers.push_back(shadow_rect(*it, x, y, w, h, radii, node));
+            }
+        }
+        if (color && s.has_background) {
+            RectCmd bg = make_rect(x, y, w, h, s.background, node);
+            round_rect(bg, radii);
+            layers.push_back(bg);
+        }
+        RectCmd shade;
+        bool shaded = s.gradient && s.gradient->stops.size() >= 2;
+        if (shaded) {
+            shade = make_rect(x, y, w, h, 0, node);
+            shade.gradient = s.gradient;
+            round_rect(shade, radii);
+            if (!s.gradient_on_top) layers.push_back(shade);
+        }
+        RectCmd picture;
+        if (background_image_rect(node, s, x, y, w, h, picture)) {
+            round_rect(picture, radii);
+            layers.push_back(picture);
+        }
+        if (shaded && s.gradient_on_top) layers.push_back(shade);
+        if (s.shadows) {
+            int bt = std::max(0, s.border_width[0]);
+            int br = std::max(0, s.border_width[1]);
+            int bb = std::max(0, s.border_width[2]);
+            int bl = std::max(0, s.border_width[3]);
+            Radii inner = inset_radii(radii, bt, br, bb, bl);
+            int iw = w - bl - br;
+            int ih = h - bt - bb;
+            if (iw > 0 && ih > 0) {
+                for (auto it = s.shadows->rbegin(); it != s.shadows->rend(); ++it) {
+                    if (it->inset) layers.push_back(shadow_rect(*it, x + bl, y + bt, iw, ih, inner, node));
+                }
+            }
+        }
+        out.insert(out.begin() + (long)std::min(at, out.size()), layers.begin(), layers.end());
     }
 
     bool background_image_rect(const Node* node, const ComputedStyle& s, int x, int y, int w, int h,
@@ -1045,15 +1195,18 @@ private:
         b.ascent = mt + box_h;
 
         if (s.visible) {
-            if (s.has_background) b.rects.push_back(make_rect(ox, mt, box_w, box_h, s.background, node));
-            RectCmd picture;
-            if (background_image_rect(node, s, ox, mt, box_w, box_h, picture)) b.rects.push_back(picture);
+            paint_background(node, s, ox, mt, box_w, box_h, true, b.rects, b.rects.size());
             if (ref.ready && w > 0 && h > 0) {
                 RectCmd img = make_rect(cx, cy, w, h, 0, node);
                 img.image = ref.id;
                 ObjectFit fit = s.object_fit;
                 if (svg && fit == ObjectFit::Fill) fit = ObjectFit::Contain;
                 fit_image(fit, ref.width, ref.height, cx, cy, w, h, img);
+                if (s.rounded) {
+                    round_rect(img, inset_radii(resolve_radii(s, box_w, box_h), m.border[0] + m.padding[0],
+                                                m.border[1] + m.padding[1], m.border[2] + m.padding[2],
+                                                m.border[3] + m.padding[3]));
+                }
                 b.rects.push_back(img);
             } else if (ref.failed && !svg && w > 1 && h > 1) {
                 const uint32_t edge = 0xC0C0C0;
@@ -1372,11 +1525,9 @@ private:
         b.box.w = std::max(0, m.margin[3] + box_w + m.margin[1]);
         b.box.h = mt + box_h + mb;
 
-        if (s.has_background) b.rects.push_back(make_rect(ox, mt, box_w, box_h, s.background, node));
-        RectCmd picture;
-        if (background_image_rect(node, s, ox, mt, box_w, box_h, picture)) b.rects.push_back(picture);
+        paint_background(node, s, ox, mt, box_w, box_h, true, b.rects, b.rects.size());
         border_rects(s, m, ox, mt, box_w, box_h, b.rects, node);
-
+        
         uint32_t color = placeholder ? kPlaceholder : s.color;
         int baseline = cy + content_h;
         if (kind == WidgetKind::TextArea) {
@@ -1814,7 +1965,9 @@ private:
 }  // namespace
 
 DisplayList layout_document(const Node* document, const StyleMap& styles, int viewport_width,
-                            FontMetrics& metrics, const Node* focused, const ImageMap* images) {
+                            FontMetrics& metrics, const Node* focused, const ImageMap* images,
+                            int viewport_height) {
     LayoutEngine engine(styles, metrics, focused, 0, std::max(viewport_width, 100), 0, images);
+    engine.set_view_height(viewport_height);
     return engine.run_document(document);
 }

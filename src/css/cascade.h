@@ -154,6 +154,8 @@ struct ComputedStyle {
     int top_px = 0;
     bool clip_hidden = false;
     bool overflow_hidden = false;
+    bool overflow_scroll = false;
+    Length max_height = auto_length();
     bool max_height_zero = false;
     bool opacity_zero = false;
     bool indent_hidden = false;
@@ -187,6 +189,9 @@ struct ComputedStyle {
     std::shared_ptr<const MotionSpec> motion;
 
     std::shared_ptr<const CssVariables> variables;
+    std::shared_ptr<const std::string> content;
+    std::shared_ptr<const Node> before_node;
+    std::shared_ptr<const Node> after_node;
 };
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
@@ -200,3 +205,6 @@ void apply_declarations(const std::vector<Declaration>& declarations, const Comp
 bool element_matches(const Node* element, const std::vector<Selector>& selectors);
 void select_elements(const Node* root, const std::vector<Selector>& selectors, bool first_only,
                      std::vector<const Node*>& out);
+
+void set_dynamic_state(const Node* hover, const Node* active, const Node* focus);
+bool uses_dynamic_pseudos(const std::vector<Stylesheet>& sheets);

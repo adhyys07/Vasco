@@ -1,11 +1,16 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
+
 
 #include "layout/layout.h"
 
-constexpr int kToolbarHeight = 40;
+constexpr int kTabStripHeight = 34;
+constexpr int kNavBarHeight = 40;
+constexpr int kToolbarHeight = kTabStripHeight + kNavBarHeight;
+
 
 enum class ChromeAction {
     None,
@@ -25,6 +30,9 @@ enum class ChromeAction {
     FullScreen,
     Settings,
     About,
+    NewTab,
+    SelectTab,
+    CloseTab,
     Exit
 };
 
@@ -58,6 +66,13 @@ public:
     }
     bool in_menu(int x, int y) const;
 
+    void set_tabs(std::vector<std::string> titles, int active) {
+        tabs_ = std::move(titles);
+        active_tab_ = active;
+    }
+    int clicked_tab() const { return clicked_tab_; }
+    int tab_at(int x, int y) const { return tab_index_at(x, y); }
+    
     ChromeAction click(int x, int y, FontMetrics& metrics);
     bool hover(int x, int y);
     int cursor_at(int x, int y) const;
@@ -68,7 +83,7 @@ public:
     DisplayList build_menu(FontMetrics& metrics);
 
 private:
-    enum class Part { None, Back, Forward, Reload, Home, Field, Zoom, Star, Go, Menu };
+    enum class Part { None, Back, Forward, Reload, Home, Field, Zoom, Star, Go, Menu, Tab, TabClose, NewTab };
 
     struct MenuRow {
         ChromeAction action = ChromeAction::None;
@@ -80,6 +95,10 @@ private:
     };
 
     void place(int width);
+    void place_tabs(int width);
+    int tab_index_at(int x, int y) const;
+    void draw_tabs(DisplayList& dl, const FontKey& font, FontMetrics& metrics);
+
     void place_menu();
     Part hit(int x, int y) const;
     int menu_row_at(int x, int y) const;
@@ -108,4 +127,11 @@ private:
     Rect back_, forward_, reload_, home_, field_, zoom_badge_, star_, go_, menu_;
     Rect menu_box_, zoom_out_, zoom_in_, zoom_full_;
     std::vector<MenuRow> rows_;
+    std::vector<std::string> tabs_;
+    std::vector<Rect> tab_boxes_;
+    std::vector<Rect> tab_close_;
+    Rect new_tab_;
+    int active_tab_ = 0;
+    int hovered_tab_ = -1;
+    int clicked_tab_ = -1;
 };

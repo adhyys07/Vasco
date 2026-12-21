@@ -1195,20 +1195,33 @@ bool Renderer::save_screenshot(const std::string& path) {
     return ok;
 }
 
-void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& clip) {
+void Renderer::draw_list(const DisplayList& list, int dx, int page_dy, const Rect& clip, int fixed_dy) {
+    if (fixed_dy == kSameOffset) fixed_dy = page_dy;
     SDL_Rect clip_rect{clip.x, clip.y, clip.w, clip.h};
     SDL_RenderSetClipRect(impl_->renderer, &clip_rect);
 
+    auto own_clip = [&](int x, int y, int cx, int cy, int cw, int ch, SDL_Rect& out) {
+        out = clip_rect;
+        if (cw < 0) return true;
+        SDL_Rect own{x + cx, y + cy, cw, ch};
+        return SDL_IntersectRect(&clip_rect, &own, &out) == SDL_TRUE;
+    };
+
     auto draw_rect = [&](const RectCmd& r) {
+        const int dy = r.fixed ? fixed_dy : page_dy;
         SDL_Rect dest{r.x + dx, r.y + dy, r.w, r.h};
         int reach = r.angle != 0 ? std::max(r.w, r.h) : 0;  // a turned box can reach past its rectangle
         if (r.shadow == 1) reach = std::max(reach, std::abs(r.shadow_dy) + std::abs(r.spread) + r.blur * 2);
         if (dest.y + dest.h + reach < clip.y || dest.y - reach > clip.y + clip.h) return;
+        SDL_Rect area;
+        if (!own_clip(dest.x, dest.y, r.clip_x, r.clip_y, r.clip_w, r.clip_h, area)) return;
+        bool clipped = r.clip_w >= 0;
+        if (clipped) SDL_RenderSetClipRect(impl_->renderer, &area);
         if (r.image >= 0) {
             if (r.rounded() && r.angle == 0) {
-                impl_->masked_image(r, dx, dy, clip_rect);
+                impl_->masked_image(r, dx, dy, area);
             } else {
-                impl_->draw_image(r, dx, dy, clip_rect);
+                impl_->draw_image(r, dx, dy, area);
             }
         } else if (r.shadow != 0) {
             impl_->draw_shadow(r, dx, dy);
@@ -1221,17 +1234,23 @@ void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& cl
         } else {
             impl_->fill(dest, r.color, r.alpha, r.angle);
         }
+        if (clipped) SDL_RenderSetClipRect(impl_->renderer, &clip_rect);
     };
 
     auto draw_text = [&](const TextRun& run) {
         if (run.hidden || run.alpha == 0) return;
+        const int dy = run.fixed ? fixed_dy : page_dy;
         int screen_y = run.y + dy;
         int reach = run.angle != 0 ? std::max(run.w, run.h) : 0;
         if (screen_y + run.h + reach < clip.y || screen_y - reach > clip.y + clip.h) return;
+        SDL_Rect area;
+        if (!own_clip(run.x + dx, screen_y, run.clip_x, run.clip_y, run.clip_w, run.clip_h, area)) return;
+        bool clipped = run.clip_w >= 0;
 
         int w = 0, h = 0;
         SDL_Texture* texture = impl_->texture_for(run.text, run.font, run.color, w, h);
         if (!texture) return;
+        if (clipped) SDL_RenderSetClipRect(impl_->renderer, &area);
 
         SDL_SetTextureAlphaMod(texture, run.alpha);
         bool plain = run.angle == 0 && run.scale_x == 1 && run.scale_y == 1;
@@ -1250,6 +1269,7 @@ void Renderer::draw_list(const DisplayList& list, int dx, int dy, const Rect& cl
             SDL_Rect line{run.x + dx, screen_y + lh - 2, lw, 1};
             impl_->fill(line, run.color, run.alpha, 0);
         }
+        if (clipped) SDL_RenderSetClipRect(impl_->renderer, &clip_rect);
     };
 
     int top = 0;

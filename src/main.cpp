@@ -173,10 +173,6 @@ Node* editable(const Node* node) {
     return const_cast<Node*>(node);
 }
 
-bool contains(const WidgetBox& box, int x, int y) {
-    return x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
-}
-
 bool is_connected(const Node* node, const Node* root) {
     for (const Node* n = node; n; n = n->parent) {
         if (n == root) return true;
@@ -450,6 +446,13 @@ DisplayList scale_list(const DisplayList& in, int zoom) {
     double z = zoom / 100.0;
     auto at = [z](int v) { return (int)std::lround(v * z); };
     auto span = [&](int start, int size) { return size > 0 ? std::max(1, at(start + size) - at(start)) : 0; };
+    auto scale_clip = [&](auto& item) {
+        if (item.clip_w < 0) return;
+        item.clip_x = at(item.clip_x);
+        item.clip_y = at(item.clip_y);
+        item.clip_w = at(item.clip_w);
+        item.clip_h = at(item.clip_h);
+    };
 
     DisplayList out;
     out.background = in.background;
@@ -479,6 +482,7 @@ DisplayList scale_list(const DisplayList& in, int zoom) {
         r.shadow_dy = at(r.shadow_dy);
         r.blur = at(r.blur);
         r.spread = at(r.spread);
+        scale_clip(r);
         out.rects.push_back(r);
     }
     out.texts.reserve(in.texts.size());
@@ -489,6 +493,7 @@ DisplayList scale_list(const DisplayList& in, int zoom) {
         run.w = at(t.w);
         run.h = at(t.h);
         run.font.px = std::max(1, at(t.font.px));
+        scale_clip(run);
         out.texts.push_back(std::move(run));
     }
     for (WidgetBox b : in.widgets) {
@@ -496,6 +501,7 @@ DisplayList scale_list(const DisplayList& in, int zoom) {
         b.y = at(b.y);
         b.w = at(b.w);
         b.h = at(b.h);
+        scale_clip(b);
         out.widgets.push_back(b);
     }
     return out;
@@ -668,6 +674,21 @@ std::string format_bytes(long long n) {
     return buf;
 }
 
+// A tab that is not shown keeps just enough to come back: its address, history, scroll and the page HTML.
+struct TabState {
+    Url current;
+    std::vector<Url> history;
+    std::vector<Url> forward_history;
+    std::string page_source;
+    std::string title;
+    int scroll = 0;
+    bool has_page = false;
+    bool trusted = false;
+    Url pending;
+    bool has_pending = false;
+    bool pending_push = false;
+};
+
 struct Browser {
     Renderer renderer;
     Chrome chrome;
@@ -707,8 +728,8 @@ struct Browser {
     int mouse_y = -1;
     int favicon = -2;
     bool favicon_shown = false;
-    bool https_fallback = false;  // the address had no scheme: https first, http if that fails
-    bool trusted_page = false;    // a page Vasco wrote itself (may use vasco-open: links)
+    bool https_fallback = false;
+    bool trusted_page = false;    
     JsEngine js;
     Settings settings;
     int zoom = 100;
@@ -719,6 +740,16 @@ struct Browser {
     std::vector<Url> forward_history;
     std::string page_source;
     std::string hovered_link;
+    const Node* hover_node = nullptr;
+    const Node* active_node = nullptr;
+    const Node* styled_hover = nullptr;
+    const Node* styled_active = nullptr;
+    const Node* styled_focus = nullptr;
+    bool dynamic_rules = false;
+    ScrollOffsets box_scroll;
+    std::vector<TabState> tabs = std::vector<TabState>(1);
+    int active_tab = 0;
+    std::vector<TabState> closed_tabs;
     FindBar find_bar;
     struct FindMatch {
         std::vector<Rect> boxes;
@@ -992,6 +1023,10 @@ struct Browser {
         zoom = settings.zoom_for(url.host);
         find_current = -1;
         hovered_link.clear();
+        hover_node = active_node = nullptr;
+        styled_hover = styled_active = styled_focus = nullptr;
+        dynamic_rules = false;
+        box_scroll.clear();
 
         styles.clear();
         display_list = DisplayList{};
@@ -1298,6 +1333,13 @@ struct Browser {
                 continue;
             }
             if (!descend) continue;
+            if (node->type == NodeType::Element) {
+                auto found = styles.find(node);
+                if (found != styles.end()) {
+                    if (found->second.after_node) stack.push_back(found->second.after_node.get());
+                    if (found->second.before_node) stack.push_back(found->second.before_node.get());
+                }
+            }
             for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) stack.push_back(it->get());
         }
         show_favicon();
@@ -1392,10 +1434,20 @@ struct Browser {
         viewport(w, h);
                 js.set_viewport(w, h);
         double now = animation_clock_ms();
-        if (w != styled_width || h != styled_height) {
+        bool state_changed = dynamic_rules && (hover_node != styled_hover || active_node != styled_active ||
+                                               focused_control != styled_focus);
+        if (w != styled_width || h != styled_height || state_changed) {
+            if (hover_node && !in_document(hover_node)) hover_node = nullptr;
+            if (active_node && !in_document(active_node)) active_node = nullptr;
+            set_dynamic_state(hover_node, active_node, focused_control);
             StyleMap previous = std::move(styles);
             styles = compute_styles(document.get(), stylesheets, w, h);
+            set_dynamic_state(nullptr, nullptr, nullptr);
             animator.restyled(previous, styles, now);
+            dynamic_rules = uses_dynamic_pseudos(stylesheets);
+            styled_hover = hover_node;
+            styled_active = active_node;
+            styled_focus = focused_control;
             styled_width = w;
             styled_height = h;
             images_dirty = true;
@@ -1406,7 +1458,8 @@ struct Browser {
         } else {
             refresh_image_refs();
         }
-        display_list = layout_document(document.get(), styles, w, renderer, focused_control, &image_map, h);
+        display_list = layout_document(document.get(), styles, w, renderer, focused_control, &image_map, h,
+                                       &box_scroll);
         layout_generation++;
         if (find_bar.is_open()) refresh_find(false);
         clamp_scroll();
@@ -1421,31 +1474,51 @@ struct Browser {
         std::string href;
     };
 
-    // What is under a point of the page, topmost first: form controls, text, then boxes and images.
+    template <typename T>
+    static bool inside_clip(const T& item, int x, int y) {
+        if (item.clip_w < 0) return true;
+        int cx = item.x + item.clip_x;
+        int cy = item.y + item.clip_y;
+        return x >= cx && x < cx + item.clip_w && y >= cy && y < cy + item.clip_h;
+    }
+
+    static const Node* real_node(const Node* node) {
+        while (node && node->type == NodeType::Element && node->tag.compare(0, 2, "::") == 0) node = node->parent;
+        return node;
+    }
+
     Hit hit_test(int x, int doc_y) const {
         Hit hit;
-        for (const WidgetBox& box : display_list.widgets) {
-            if (contains(box, x, doc_y)) {
-                hit.node = box.node;
-                hit.widget = true;
-                hit.box = box;
-                return hit;
+        int view_y = doc_y - scroll;
+        auto over = [&](const auto& item, int w, int h) {
+            int y = item.fixed ? view_y : doc_y;
+            return x >= item.x && x < item.x + w && y >= item.y && y < item.y + h && inside_clip(item, x, y);
+        };
+        for (int pass = 0; pass < 2; pass++) {
+            bool fixed = pass == 0;
+            for (const WidgetBox& box : display_list.widgets) {
+                if (box.fixed == fixed && over(box, box.w, box.h)) {
+                    hit.node = box.node;
+                    hit.widget = true;
+                    hit.box = box;
+                    return hit;
+                }
             }
-        }
-        for (auto it = display_list.texts.rbegin(); it != display_list.texts.rend(); ++it) {
-            const TextRun& run = *it;
-            if (!run.hidden && x >= run.x && x < run.x + run.w && doc_y >= run.y && doc_y < run.y + run.h) {
-                hit.node = run.node;
-                hit.text = true;
-                hit.href = run.href;
-                return hit;
+            for (auto it = display_list.texts.rbegin(); it != display_list.texts.rend(); ++it) {
+                const TextRun& run = *it;
+                if (run.fixed == fixed && !run.hidden && over(run, run.w, run.h)) {
+                    hit.node = real_node(run.node);
+                    hit.text = true;
+                    hit.href = run.href;
+                    return hit;
+                }
             }
-        }
-        for (auto it = display_list.rects.rbegin(); it != display_list.rects.rend(); ++it) {
-            const RectCmd& r = *it;
-            if (r.node && x >= r.x && x < r.x + r.w && doc_y >= r.y && doc_y < r.y + r.h) {
-                hit.node = r.node;
-                return hit;
+            for (auto it = display_list.rects.rbegin(); it != display_list.rects.rend(); ++it) {
+                const RectCmd& r = *it;
+                if (r.fixed == fixed && r.node && over(r, r.w, r.h)) {
+                    hit.node = real_node(r.node);
+                    return hit;
+                }
             }
         }
         return hit;
@@ -1454,6 +1527,13 @@ struct Browser {
     static std::string link_href(const Node* node) {
         for (const Node* n = node; n; n = n->parent) {
             if (n->type == NodeType::Element && n->tag == "a" && n->attrs.count("href")) return n->attr("href");
+        }
+        return "";
+    }
+
+    static std::string link_target(const Node* node) {
+        for (const Node* n = node; n; n = n->parent) {
+            if (n->type == NodeType::Element && n->tag == "a" && n->attrs.count("href")) return n->attr("target");
         }
         return "";
     }
@@ -1516,11 +1596,13 @@ struct Browser {
             int part = chrome.cursor_at(mouse_x, mouse_y);
             renderer.set_cursor(part == 1 ? Cursor::Text : part == 2 ? Cursor::Pointer : Cursor::Default);
             set_hovered_link("");
+            set_hover(nullptr);
             return;
         }
         if (find_bar.contains(mouse_x, mouse_y)) {
             renderer.set_cursor(find_bar.over_field(mouse_x, mouse_y) ? Cursor::Text : Cursor::Pointer);
             set_hovered_link("");
+            set_hover(nullptr);
             return;
         }
         Hit hit = hit_test(to_css(mouse_x), to_css(mouse_y - kToolbarHeight) + scroll);
@@ -1544,6 +1626,43 @@ struct Browser {
         }
         renderer.set_cursor(cursor, custom, s ? s->cursor_hot_x : 0, s ? s->cursor_hot_y : 0);
         set_hovered_link(hit.widget ? "" : hit.href.empty() ? link_href(hit.node) : hit.href);
+        set_hover(hit.node);
+    }
+
+    void set_hover(const Node* node) {
+        if (node == hover_node) return;
+        hover_node = node;
+        if (dynamic_rules) relayout();
+    }
+
+    void press(const Node* node) {
+        active_node = node;
+        if (dynamic_rules) relayout();
+    }
+
+    void release_active() {
+        if (!active_node) return;
+        active_node = nullptr;
+        if (dynamic_rules) relayout();
+    }
+
+    bool scroll_box_at(int mx, int my, int delta) {
+        if (mx < 0 || my < kToolbarHeight || delta == 0) return false;
+        int x = to_css(mx);
+        int view_y = to_css(my - kToolbarHeight);
+        int doc_y = view_y + scroll;
+        const ScrollBox* best = nullptr;
+        for (const ScrollBox& b : display_list.scrollers) {
+            int y = b.fixed ? view_y : doc_y;
+            if (x < b.x || x >= b.x + b.w || y < b.y || y >= b.y + b.h) continue;
+            int room = delta > 0 ? b.extent - b.offset : b.offset;
+            if (room <= 0) continue;
+            if (!best || (long long)b.w * b.h < (long long)best->w * best->h) best = &b;
+        }
+        if (!best) return false;
+        box_scroll[best->node] = std::clamp(best->offset + delta, 0, best->extent);
+        relayout();
+        return true;
     }
 
     void mouse_moved(int x, int y) {
@@ -1588,7 +1707,8 @@ struct Browser {
                 } else {
                     reload();
                 }
-                break;            case ChromeAction::Home: go_home(); break;
+                break;
+            case ChromeAction::Home: go_home(); break;
             case ChromeAction::ZoomIn: zoom_step(1); break;
             case ChromeAction::ZoomOut: zoom_step(-1); break;
             case ChromeAction::ZoomReset: set_zoom(settings.default_zoom); break;
@@ -1606,6 +1726,9 @@ struct Browser {
                 SDL_PushEvent(&quit);
                 break;
             }
+            case ChromeAction::NewTab: new_tab(); break;
+            case ChromeAction::SelectTab: switch_to(chrome.clicked_tab()); break;
+            case ChromeAction::CloseTab: close_tab(chrome.clicked_tab()); break;
             case ChromeAction::None: break;
         }
         needs_paint = true;
@@ -1762,6 +1885,7 @@ struct Browser {
 
         int doc_y = to_css(mouse_y - kToolbarHeight) + scroll;
         Hit hit = hit_test(to_css(mouse_x), doc_y);
+        press(hit.node);
         if (hit.widget) {
             activate(hit.box);
             return;
@@ -1771,11 +1895,17 @@ struct Browser {
         const Node* target = hit.node;
         std::string href = hit.href.empty() ? link_href(target) : hit.href;
         if (!target && href.empty()) return;
+        bool ctrl_click = (SDL_GetModState() & KMOD_CTRL) != 0;
+        bool in_new_tab = !href.empty() && (ctrl_click || lower(link_target(target)) == "_blank");
         bool prevented = target && js.fire(target, "click");
         if (after_js() || prevented) return;
         if (href.empty()) {
             const Node* control = target && in_document(target) ? label_control(target) : nullptr;
             if (control) activate_control(control);
+            return;
+        }
+        if (in_new_tab) {
+            open_link_in_tab(href, ctrl_click);
             return;
         }
         follow_link(href);
@@ -1839,8 +1969,194 @@ struct Browser {
         needs_paint = true;
     }
 
-    int to_css(int device) const { return device * 100 / zoom; }
+    void save_tab() {
+        TabState& t = tabs[active_tab];
+        t.current = current;
+        t.history = history;
+        t.forward_history = forward_history;
+        t.page_source = page_source;
+        t.title = page_title;
+        t.scroll = scroll;
+        t.has_page = has_page;
+        t.trusted = trusted_page;
+        t.has_pending = nav.job && !nav.job->post;
+        if (t.has_pending) {
+            t.pending = nav.url;
+            t.pending_push = nav.push_history;
+        }
+    }
 
+    void blank_page() {
+        stop_loading();
+        if (focused_control) {
+            focused_control = nullptr;
+            SDL_StopTextInput();
+        }
+        js.reset();
+        animator.reset();
+        document.reset();
+        styles.clear();
+        display_list = DisplayList{};
+        image_map.clear();
+        hover_node = active_node = nullptr;
+        styled_hover = styled_active = styled_focus = nullptr;
+        dynamic_rules = false;
+        box_scroll.clear();
+        page_source.clear();
+        page_title.clear();
+        hovered_link.clear();
+        trusted_page = false;
+        has_refresh = false;
+        scroll = 0;
+        styled_width = styled_height = -1;
+        layout_generation++;
+        needs_paint = true;
+    }
+
+    void restore_tab() {
+        TabState t = tabs[active_tab];
+        if (find_bar.is_open()) close_find();
+        chrome.close_menu();
+        if (chrome.focused()) chrome.blur();
+        blank_page();
+        history = t.history;
+        forward_history = t.forward_history;
+        current = t.current;
+        has_page = false;
+        if (t.has_pending) {
+            has_page = t.has_page;
+            chrome.set_url(t.pending.to_string());
+            load(t.pending, t.pending_push);
+        } else if (t.has_page) {
+            show(t.page_source, t.current, false);
+            trusted_page = t.trusted;
+            scroll = t.scroll;
+            clamp_scroll();
+        } else {
+            go_home();
+            focus_address();
+        }
+        chrome.set_can_go_back(!history.empty());
+        chrome.set_can_go_forward(!forward_history.empty());
+        renderer.set_title(page_title.empty() ? "minibrowser" : page_title + " - minibrowser");
+        needs_paint = true;
+    }
+
+    void switch_to(int index) {
+        if (index < 0 || index >= (int)tabs.size() || index == active_tab) return;
+        save_tab();
+        active_tab = index;
+        restore_tab();
+    }
+
+    void new_tab() {
+        save_tab();
+        tabs.push_back(TabState{});
+        active_tab = (int)tabs.size() - 1;
+        restore_tab();
+    }
+
+    void close_tab(int index) {
+        if (index < 0 || index >= (int)tabs.size()) return;
+        if (index == active_tab) save_tab();
+        closed_tabs.push_back(tabs[index]);
+        if (closed_tabs.size() > 25) closed_tabs.erase(closed_tabs.begin());
+        if (tabs.size() == 1) {
+            tabs[0] = TabState{};
+            active_tab = 0;
+            restore_tab();
+            return;
+        }
+        bool was_active = index == active_tab;
+        tabs.erase(tabs.begin() + index);
+        if (index < active_tab) {
+            active_tab--;
+        } else if (was_active) {
+            active_tab = std::min(index, (int)tabs.size() - 1);
+            restore_tab();
+        }
+        needs_paint = true;
+    }
+
+    void reopen_closed_tab() {
+        if (closed_tabs.empty()) return;
+        TabState t = closed_tabs.back();
+        closed_tabs.pop_back();
+        save_tab();
+        tabs.insert(tabs.begin() + active_tab + 1, t);
+        active_tab++;
+        restore_tab();
+    }
+
+    void open_link_in_tab(const std::string& href, bool background) {
+        std::string scheme = lower(href.substr(0, 11));
+        if (scheme == "javascript:" || scheme == "vasco-open:") {
+            follow_link(href);
+            return;
+        }
+        Url target;
+        std::string err;
+        if (!resolve_url(current, href, target, err)) {
+            std::printf("bad link %s: %s\n", href.c_str(), err.c_str());
+            return;
+        }
+        TabState tab;
+        tab.pending = target;
+        tab.has_pending = true;
+        tab.title = target.host;
+        tabs.insert(tabs.begin() + active_tab + 1, tab);
+        if (background) {
+            needs_paint = true;
+            return;
+        }
+        save_tab();
+        active_tab++;
+        restore_tab();
+    }
+
+    void middle_click(int mx, int my) {
+        if (my < kTabStripHeight) {
+            int index = chrome.tab_at(mx, my);
+            if (index >= 0) close_tab(index);
+            return;
+        }
+        if (my < kToolbarHeight || chrome.menu_open() || find_bar.contains(mx, my)) return;
+        Hit hit = hit_test(to_css(mx), to_css(my - kToolbarHeight) + scroll);
+        if (hit.widget) return;
+        std::string href = hit.href.empty() ? link_href(hit.node) : hit.href;
+        if (!href.empty()) open_link_in_tab(href, true);
+    }
+
+    std::vector<std::string> tab_titles() const {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < tabs.size(); i++) {
+            if ((int)i == active_tab) {
+                if (!page_title.empty()) {
+                    out.push_back(page_title);
+                } else if (nav.job) {
+                    out.push_back("Loading...");
+                } else if (has_page) {
+                    out.push_back(current.to_string());
+                } else {
+                    out.push_back("New tab");
+                }
+                continue;
+            }
+            const TabState& t = tabs[i];
+            if (!t.title.empty()) {
+                out.push_back(t.title);
+            } else if (t.has_pending) {
+                out.push_back(t.pending.to_string());
+            } else if (t.has_page) {
+                out.push_back(t.current.to_string());
+            } else {
+                out.push_back("New tab");
+            }
+        }
+        return out;
+    }
+
+    int to_css(int device) const { return device * 100 / zoom; }
     void set_zoom(int percent) {
         percent = std::max(25, std::min(500, percent));
         if (percent == zoom) return;
@@ -2186,6 +2502,33 @@ struct Browser {
                 case SDLK_u: view_source(); return true;
                 case SDLK_r: reload(); return true;
                 case SDLK_l: focus_address(); return true;
+                case SDLK_t:
+                    if (shift) {
+                        reopen_closed_tab();
+                    } else {
+                        new_tab();
+                    }
+                    return true;
+                case SDLK_w:
+                case SDLK_F4:
+                    close_tab(active_tab);
+                    return true;
+                case SDLK_TAB:
+                    switch_to((active_tab + (shift ? -1 : 1) + (int)tabs.size()) % (int)tabs.size());
+                    return true;
+                case SDLK_PAGEDOWN:
+                    switch_to((active_tab + 1) % (int)tabs.size());
+                    return true;
+                case SDLK_PAGEUP:
+                    switch_to((active_tab - 1 + (int)tabs.size()) % (int)tabs.size());
+                    return true;
+                case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4:
+                case SDLK_5: case SDLK_6: case SDLK_7: case SDLK_8:
+                    switch_to((int)(key - SDLK_1));
+                    return true;
+                case SDLK_9:
+                    switch_to((int)tabs.size() - 1);
+                    return true;
                 default: break;
             }
         }
@@ -2236,12 +2579,12 @@ struct Browser {
         int dy = kToolbarHeight - (int)std::lround(scroll * zoom / 100.0);
         renderer.fill_rect(page, display_list.background);
         if (find_matches.empty()) {
-            renderer.draw_list(page_list(), 0, dy, page);
+            renderer.draw_list(page_list(), 0, dy, page, kToolbarHeight);
         } else {
             DisplayList marked = page_list();
             DisplayList marks = find_highlights();
             marked.rects.insert(marked.rects.end(), marks.rects.begin(), marks.rects.end());
-            renderer.draw_list(marked, 0, dy, page);
+            renderer.draw_list(marked, 0, dy, page, kToolbarHeight);
         }
         std::string status = loading_status();
         if (status.empty() && settings.show_link_preview) status = hovered_link;
@@ -2249,6 +2592,7 @@ struct Browser {
         if (find_bar.is_open()) {
             renderer.draw_list(find_bar.build(w, find_current, (int)find_matches.size(), renderer), 0, 0, page);
         }
+        chrome.set_tabs(tab_titles(), active_tab);
         renderer.draw_list(chrome.build(w, renderer), 0, 0, Rect{0, 0, w, kToolbarHeight});
         if (chrome.menu_open()) renderer.draw_list(chrome.build_menu(renderer), 0, 0, Rect{0, 0, w, h});
         if (screenshot) {
@@ -2402,6 +2746,7 @@ int main(int argc, char* argv[]) {
                     } else if (event.window.event == SDL_WINDOWEVENT_LEAVE) {
                         if (browser.chrome.hover(-1, -1)) browser.needs_paint = true;
                         browser.mouse_x = browser.mouse_y = -1;
+                        browser.set_hover(nullptr);
                     }
                     break;
 
@@ -2413,7 +2758,8 @@ int main(int argc, char* argv[]) {
                     if (SDL_GetModState() & KMOD_CTRL) {
                         if (event.wheel.y != 0) browser.zoom_step(event.wheel.y > 0 ? 1 : -1);
                     } else {
-                        browser.scroll_by(-event.wheel.y * kLineScroll);
+                        int delta = -event.wheel.y * kLineScroll;
+                        if (!browser.scroll_box_at(browser.mouse_x, browser.mouse_y, delta)) browser.scroll_by(delta);
                     }
                     browser.update_cursor();
                     break;
@@ -2422,7 +2768,14 @@ int main(int argc, char* argv[]) {
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         browser.click(event.button.x, event.button.y);
                         browser.update_cursor();
+                    } else if (event.button.button == SDL_BUTTON_MIDDLE) {
+                        browser.middle_click(event.button.x, event.button.y);
+                        browser.update_cursor();
                     }
+                    break;
+
+                case SDL_MOUSEBUTTONUP:
+                    if (event.button.button == SDL_BUTTON_LEFT) browser.release_active();
                     break;
 
                 case SDL_TEXTINPUT:

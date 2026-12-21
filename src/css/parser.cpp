@@ -334,7 +334,11 @@ public:
                 PseudoClass p;
                 int spec = 0;
                 if (!pseudo(p, spec)) return false;
-                out.pseudos.push_back(p);
+                if (p.kind == PseudoKind::Before || p.kind == PseudoKind::After) {
+                    out.pseudo_element = p.kind == PseudoKind::Before ? "before" : "after";
+                } else {
+                    out.pseudos.push_back(p);
+                }
                 specificity += spec;
                 any = true;
             } else {
@@ -438,8 +442,12 @@ private:
             i_ = close + 1;
         }
 
-        if (element || name == "before" || name == "after" || name == "first-line" ||
-            name == "first-letter") {
+        if (name == "before" || name == "after") {
+            out.kind = name == "before" ? PseudoKind::Before : PseudoKind::After;
+            spec = 1;
+            return true;
+        }
+        if (element || name == "first-line" || name == "first-letter") {
             out.kind = PseudoKind::Never;
             spec = 1;
             return true;
@@ -481,6 +489,14 @@ private:
             out.kind = PseudoKind::Disabled;
         } else if (name == "enabled") {
             out.kind = PseudoKind::Enabled;
+        } else if (name == "hover") {
+            out.kind = PseudoKind::Hover;
+        } else if (name == "active") {
+            out.kind = PseudoKind::Active;
+        } else if (name == "focus" || name == "focus-visible") {
+            out.kind = PseudoKind::Focus;
+        } else if (name == "focus-within") {
+            out.kind = PseudoKind::FocusWithin;
         } else if (name == "not" || name == "is" || name == "where" || name == "matches" ||
                    name == "any" || name == "-webkit-any" || name == "-moz-any") {
             int arg_spec = 0;

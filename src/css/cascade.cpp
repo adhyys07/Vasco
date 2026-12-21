@@ -1321,6 +1321,34 @@ int element_index(const Node* el, bool from_end, bool same_type) {
     return index;
 }
 
+struct DynamicState {
+    const Node* hover = nullptr;
+    const Node* active = nullptr;
+    const Node* focus = nullptr;
+};
+
+DynamicState g_dynamic;
+
+bool chain_contains(const Node* from, const Node* el) {
+    for (const Node* n = from; n; n = n->parent) {
+        if (n == el) return true;
+    }
+    return false;
+}
+
+bool compound_dynamic(const CompoundSelector& c) {
+    for (const PseudoClass& p : c.pseudos) {
+        if (p.kind == PseudoKind::Hover || p.kind == PseudoKind::Active || p.kind == PseudoKind::Focus ||
+            p.kind == PseudoKind::FocusWithin) {
+            return true;
+        }
+        for (const CompoundSelector& arg : p.args) {
+            if (compound_dynamic(arg)) return true;
+        }
+    }
+    return false;
+}
+
 bool nth_match(int a, int b, int k) {
     if (a == 0) return k == b;
     int d = k - b;
@@ -1476,6 +1504,16 @@ private:
                     if (compound(c, el)) return true;
                 }
                 return false;
+            case PseudoKind::Hover:
+                return chain_contains(g_dynamic.hover, el);
+            case PseudoKind::Active:
+                return chain_contains(g_dynamic.active, el);
+            case PseudoKind::Focus:
+                return el == g_dynamic.focus;
+            case PseudoKind::FocusWithin:
+                return chain_contains(g_dynamic.focus, el);
+            case PseudoKind::Before:
+            case PseudoKind::After:
             case PseudoKind::Never:
                 return false;
         }
@@ -2098,6 +2136,92 @@ const Stylesheet& user_agent_sheet() {
     return sheet;
 }
 
+void put_utf8(std::string& out, unsigned long cp) {
+    if (cp == 0 || cp > 0x10FFFF) cp = 0xFFFD;
+    if (cp < 0x80) {
+        out += (char)cp;
+    } else if (cp < 0x800) {
+        out += (char)(0xC0 | (cp >> 6));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += (char)(0xE0 | (cp >> 12));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else {
+        out += (char)(0xF0 | (cp >> 18));
+        out += (char)(0x80 | ((cp >> 12) & 0x3F));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    }
+}
+
+// The text a `content` value produces: strings, attr(), quotes. Icon-font code points are dropped.
+std::string content_text(const std::string& raw, const Node* el) {
+    std::string out;
+    size_t i = 0;
+    while (i < raw.size()) {
+        char c = raw[i];
+        if (c == '"' || c == '\'') {
+            i++;
+            while (i < raw.size() && raw[i] != c) {
+                if (raw[i] == '\\' && i + 1 < raw.size()) {
+                    i++;
+                    if (std::isxdigit((unsigned char)raw[i])) {
+                        size_t start = i;
+                        while (i < raw.size() && i - start < 6 && std::isxdigit((unsigned char)raw[i])) i++;
+                        unsigned long cp = std::strtoul(raw.substr(start, i - start).c_str(), nullptr, 16);
+                        if (i < raw.size() && is_space(raw[i])) i++;
+                        if (cp >= 0xE000 && cp <= 0xF8FF) continue;
+                        put_utf8(out, cp);
+                    } else if (raw[i] == '\n') {
+                        i++;
+                    } else {
+                        out += raw[i++];
+                    }
+                    continue;
+                }
+                out += raw[i++];
+            }
+            i++;
+            continue;
+        }
+        if (is_space(c)) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        while (i < raw.size() && !is_space(raw[i]) && raw[i] != '(' && raw[i] != '"' && raw[i] != '\'') i++;
+        std::string word = to_lower(raw.substr(start, i - start));
+        std::string arg;
+        if (i < raw.size() && raw[i] == '(') {
+            size_t close = matching_paren(raw, i);
+            if (close == std::string::npos) break;
+            arg = trim(raw.substr(i + 1, close - i - 1));
+            i = close + 1;
+        }
+        if (word == "attr") {
+            out += el->attr(to_lower(arg.substr(0, arg.find_first_of(" ,"))));
+        } else if (word == "open-quote") {
+            out += "\xE2\x80\x9C";
+        } else if (word == "close-quote") {
+            out += "\xE2\x80\x9D";
+        }
+        if (i == start) i++;
+    }
+    return out;
+}
+
+bool takes_no_pseudo(const std::string& tag) {
+    static const char* const tags[] = {"img",    "input", "br",     "meta",   "link",     "area",
+                                       "base",   "col",   "embed",  "source", "track",    "wbr",
+                                       "select", "textarea", "iframe", "video", "audio", "canvas",
+                                       "svg",    "script", "style", "head",   "title"};
+    for (const char* t : tags) {
+        if (tag == t) return true;
+    }
+    return false;
+}
+
 class StyleEngine {
 public:
     StyleEngine(int vw, int vh) : vw_(vw), vh_(vh) {}
@@ -2113,7 +2237,6 @@ public:
         for (const auto& child : document->children) visit(child.get(), initial, out);
     }
 
-    // Declarations on top of an existing style (keyframes), in the same order compute() uses.
     void apply_extra(const std::vector<Declaration>& decls, ComputedStyle& s, const ComputedStyle& parent,
                      int root_font_px) {
         root_font_px_ = std::max(1, root_font_px);
@@ -2162,6 +2285,7 @@ private:
     Matcher matcher_;
     int vw_, vh_;
     int root_font_px_ = 16;
+    bool pseudo_rules_ = false;
 
     void add_sheet(const Stylesheet& sheet, int origin, int& order) {
         for (const StyleRule& rule : sheet.rules) {
@@ -2177,6 +2301,7 @@ private:
             int rule_order = order++;
             for (const Selector& selector : rule.selectors) {
                 const CompoundSelector& last = selector.parts.back();
+                if (!last.pseudo_element.empty()) pseudo_rules_ = true;
                 Entry entry{&selector, &rule, origin, rule_order};
                 if (!last.id.empty()) {
                     by_id_[last.id].push_back(entry);
@@ -2195,13 +2320,19 @@ private:
         if (node->type != NodeType::Element) return;
         ComputedStyle style = compute(node, parent);
         if (node->tag == "html") root_font_px_ = std::max(1, style.font_px);
-        const ComputedStyle& stored = out.emplace(node, std::move(style)).first->second;
+        ComputedStyle& stored = out.emplace(node, std::move(style)).first->second;
         if (stored.display == DisplayKind::None) return;
+        if (pseudo_rules_ && !takes_no_pseudo(node->tag)) {
+            stored.before_node = make_pseudo(node, stored, "before", out);
+            stored.after_node = make_pseudo(node, stored, "after", out);
+        }
         for (const auto& child : node->children) visit(child.get(), stored, out);
     }
 
-    void collect(const std::vector<Entry>& list, const Node* el, std::vector<Matched>& matched) {
+    void collect(const std::vector<Entry>& list, const Node* el, const std::string& pseudo,
+                 std::vector<Matched>& matched) {
         for (const Entry& entry : list) {
+            if (entry.selector->parts.back().pseudo_element != pseudo) continue;
             if (!matcher_.matches(*entry.selector, el)) continue;
             int index = 0;
             for (const Declaration& decl : entry.rule->declarations) {
@@ -2234,20 +2365,24 @@ private:
         return s;
     }
 
-    ComputedStyle compute(const Node* el, const ComputedStyle& parent) {
-        std::vector<Matched> matched;
+    void gather(const Node* el, const std::string& pseudo, std::vector<Matched>& matched) {
         const std::string& id = el->attr("id");
         if (!id.empty()) {
             auto it = by_id_.find(id);
-            if (it != by_id_.end()) collect(it->second, el, matched);
+            if (it != by_id_.end()) collect(it->second, el, pseudo, matched);
         }
         for (const std::string& name : matcher_.classes(el)) {
             auto it = by_class_.find(name);
-            if (it != by_class_.end()) collect(it->second, el, matched);
+            if (it != by_class_.end()) collect(it->second, el, pseudo, matched);
         }
         auto tag_it = by_tag_.find(el->tag);
-        if (tag_it != by_tag_.end()) collect(tag_it->second, el, matched);
-        collect(universal_, el, matched);
+        if (tag_it != by_tag_.end()) collect(tag_it->second, el, pseudo, matched);
+        collect(universal_, el, pseudo, matched);
+    }
+
+    ComputedStyle compute(const Node* el, const ComputedStyle& parent) {
+        std::vector<Matched> matched;
+        gather(el, std::string(), matched);
 
         std::vector<Declaration> hints = presentational_hints(el);
         for (size_t i = 0; i < hints.size(); i++) {
@@ -2259,7 +2394,10 @@ private:
         for (size_t i = 0; i < inline_decls.size(); i++) {
             matched.push_back(Matched{&inline_decls[i], inline_decls[i].important ? 5 : 3, 0, 0, (int)i});
         }
+        return resolve(matched, parent);
+    }
 
+    ComputedStyle resolve(std::vector<Matched>& matched, const ComputedStyle& parent) {
         std::sort(matched.begin(), matched.end(), [](const Matched& a, const Matched& b) {
             return std::tie(a.rank, a.specificity, a.order, a.index) <
                    std::tie(b.rank, b.specificity, b.order, b.index);
@@ -2293,6 +2431,33 @@ private:
 
         finish(s, parent);
         return s;
+    }
+
+    bool compute_pseudo(const Node* el, const ComputedStyle& host, const std::string& which,
+                        ComputedStyle& out) {
+        std::vector<Matched> matched;
+        gather(el, which, matched);
+        bool has_content = false;
+        for (const Matched& m : matched) {
+            if (m.decl->property == "content") has_content = true;
+        }
+        if (!has_content) return false;
+        out = resolve(matched, host);
+        return out.content && out.display != DisplayKind::None;
+    }
+
+    std::shared_ptr<const Node> make_pseudo(const Node* host, const ComputedStyle& host_style,
+                                            const char* which, StyleMap& out) {
+        ComputedStyle ps;
+        if (!compute_pseudo(host, host_style, which, ps)) return nullptr;
+        auto node = std::make_shared<Node>();
+        node->type = NodeType::Element;
+        node->tag = std::string("::") + which;
+        node->parent = const_cast<Node*>(host);
+        std::string text = content_text(*ps.content, host);
+        if (!text.empty()) node->add_child(Node::make_text(text));
+        out.emplace(node.get(), std::move(ps));
+        return node;
     }
 
     void apply_variables(const std::vector<Matched>& matched, ComputedStyle& s) {
@@ -2464,6 +2629,11 @@ private:
         } else if (prop == "max-height") {
             Length l;
             s.max_height_zero = parse_length(v, ctx, l, false) && l.is_fixed() && l.px <= 0;
+            if (v == "none") {
+                s.max_height = auto_length();
+            } else if (parse_length(v, ctx, l, false)) {
+                s.max_height = l;
+            }
         } else if (prop == "box-sizing") {
             s.border_box = v == "border-box";
         } else if (prop == "flex-direction") {
@@ -2513,8 +2683,16 @@ private:
                             v.find("inset(100%") != std::string::npos ||
                             v.find("circle(0") != std::string::npos;
         } else if (prop == "overflow" || prop == "overflow-x" || prop == "overflow-y") {
+            if (v == "visible" && prop == "overflow") {
+                s.overflow_hidden = false;
+                s.overflow_scroll = false;
+            }
             if (v.find("hidden") != std::string::npos || v.find("clip") != std::string::npos) {
                 s.overflow_hidden = true;
+            }
+            if (v.find("auto") != std::string::npos || v.find("scroll") != std::string::npos ||
+                v.find("overlay") != std::string::npos) {
+                s.overflow_scroll = true;
             }
         } else if (prop == "opacity") {
             char* end = nullptr;
@@ -2567,6 +2745,12 @@ private:
             if (v == "scale-down") s.object_fit = ObjectFit::ScaleDown;
         } else if (starts_with(prop, "animation-") || starts_with(prop, "transition-")) {
             set_motion(prop, trim(raw), s);
+        } else if (prop == "content") {
+            if (v == "none" || v == "normal" || v == "initial") {
+                s.content.reset();
+            } else {
+                s.content = std::make_shared<const std::string>(trim(raw));
+            }
         } else if (prop == "text-indent") {
             Length l;
             s.indent_hidden = parse_length(v, ctx, l, false) && l.is_fixed() && l.px <= -999;
@@ -2593,7 +2777,9 @@ private:
                             s.top_px <= -999)) {
             s.display = DisplayKind::None;
         }
-        if (s.overflow_hidden && (fixed_h == 0 || s.max_height_zero)) s.display = DisplayKind::None;
+        if ((s.overflow_hidden || s.overflow_scroll) && (fixed_h == 0 || s.max_height_zero)) {
+            s.display = DisplayKind::None;
+        }
         if (s.masked) s.has_background = false;
 
         if (parent.flex_container || out_of_flow) {
@@ -2653,6 +2839,7 @@ bool element_matches(const Node* element, const std::vector<Selector>& selectors
     if (!element || element->type != NodeType::Element) return false;
     Matcher matcher;
     for (const Selector& selector : selectors) {
+        if (!selector.parts.back().pseudo_element.empty()) continue;
         if (matcher.matches(selector, element)) return true;
     }
     return false;
@@ -2669,6 +2856,7 @@ void select_elements(const Node* root, const std::vector<Selector>& selectors, b
         stack.pop_back();
         if (node->type != NodeType::Element) continue;
         for (const Selector& selector : selectors) {
+            if (!selector.parts.back().pseudo_element.empty()) continue;
             if (matcher.matches(selector, node)) {
                 out.push_back(node);
                 if (first_only) return;
@@ -2677,4 +2865,24 @@ void select_elements(const Node* root, const std::vector<Selector>& selectors, b
         }
         for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) stack.push_back(it->get());
     }
+}
+
+
+void set_dynamic_state(const Node* hover, const Node* active, const Node* focus) {
+    g_dynamic.hover = hover;
+    g_dynamic.active = active;
+    g_dynamic.focus = focus;
+}
+
+bool uses_dynamic_pseudos(const std::vector<Stylesheet>& sheets) {
+    for (const Stylesheet& sheet : sheets) {
+        for (const StyleRule& rule : sheet.rules) {
+            for (const Selector& selector : rule.selectors) {
+                for (const CompoundSelector& part : selector.parts) {
+                    if (compound_dynamic(part)) return true;
+                }
+            }
+        }
+    }
+    return false;
 }

@@ -28,6 +28,9 @@ constexpr uint32_t kBadgeHoverBg = 0xD2E3FC;
 constexpr uint32_t kBadgeText = 0x1A4F9C;
 constexpr uint32_t kBookmarkOn = 0xD93025;
 constexpr uint32_t kBookmarkOff = 0xB0B0B0;
+constexpr uint32_t kTabStripBg = 0xDEE1E6;
+constexpr uint32_t kTabHoverBg = 0xEBEDF0;
+constexpr uint32_t kTabTextColor = 0x45474A;
 
 constexpr int kFieldPadding = 6;
 constexpr int kButtonSize = 28;
@@ -39,6 +42,11 @@ constexpr int kBadgeWidth = 50;
 constexpr int kMenuWidth = 300;
 constexpr int kMenuRowHeight = 32;
 constexpr int kMenuRuleHeight = 9;
+constexpr int kTabTop = 6;
+constexpr int kMinTabWidth = 48;
+constexpr int kMaxTabWidth = 220;
+constexpr int kNewTabWidth = 28;
+constexpr int kCloseSize = 18;
 
 const char* const kBackGlyph = "\xE2\x86\x90";
 const char* const kForwardGlyph = "\xE2\x86\x92";
@@ -47,6 +55,8 @@ const char* const kMenuGlyph = "\xE2\x89\xA1";
 const char* const kHeartGlyph = "\xE2\x99\xA5";
 const char* const kMinusGlyph = "\xE2\x88\x92";
 const char* const kFullScreenGlyph = "\xE2\x96\xA1";
+const char* const kCloseGlyph = "\xC3\x97";
+const char* const kEllipsis = "\xE2\x80\xA6";
 
 FontKey ui_font() {
     FontKey font;
@@ -126,6 +136,26 @@ void push_centered(DisplayList& dl, const std::string& text, const Rect& box, co
               metrics);
 }
 
+std::string fit_text(const std::string& text, int max_w, const FontKey& font, FontMetrics& metrics) {
+    if (max_w <= 0) return "";
+    std::string s = text.size() > 120 ? text.substr(0, prev_char(text, 120)) : text;
+    if (s.size() == text.size() && metrics.measure(s, font) <= max_w) return s;
+    while (!s.empty() && metrics.measure(s + kEllipsis, font) > max_w) s.erase(prev_char(s, s.size()));
+    return s.empty() ? "" : s + kEllipsis;
+}
+
+void push_round(DisplayList& dl, const Rect& r, uint32_t color, int top, int bottom) {
+    RectCmd cmd;
+    cmd.x = r.x;
+    cmd.y = r.y;
+    cmd.w = r.w;
+    cmd.h = r.h;
+    cmd.color = color;
+    cmd.rx[0] = cmd.ry[0] = cmd.rx[1] = cmd.ry[1] = top;
+    cmd.rx[2] = cmd.ry[2] = cmd.rx[3] = cmd.ry[3] = bottom;
+    dl.rects.push_back(cmd);
+}
+
 std::string visible_slice(const std::string& text, size_t caret, int max_width,
                           const FontKey& font, FontMetrics& metrics, size_t& start_out) {
     size_t start = 0;
@@ -170,7 +200,8 @@ void Chrome::blur() {
 
 void Chrome::place(int width) {
     width_ = width;
-    int y = (kToolbarHeight - kButtonSize) / 2;
+    place_tabs(width);
+    int y = kTabStripHeight + (kNavBarHeight - kButtonSize) / 2;
     int x = 8;
     back_ = Rect{x, y, kButtonSize, kButtonSize};
     x += kButtonSize + 2;
@@ -199,6 +230,58 @@ void Chrome::place(int width) {
     }
 }
 
+void Chrome::place_tabs(int width) {
+    tab_boxes_.clear();
+    tab_close_.clear();
+    int n = (int)tabs_.size();
+    int avail = width - 16 - kNewTabWidth - 8;
+    int w = n > 0 ? std::clamp(avail / n, kMinTabWidth, kMaxTabWidth) : kMaxTabWidth;
+    int x = 8;
+    for (int i = 0; i < n; i++) {
+        Rect box{x, kTabTop, w - 2, kTabStripHeight - kTabTop};
+        tab_boxes_.push_back(box);
+        bool room = w >= 90 || i == active_tab_;
+        tab_close_.push_back(room ? Rect{box.x + box.w - kCloseSize - 6, box.y + (box.h - kCloseSize) / 2,
+                                         kCloseSize, kCloseSize}
+                                  : Rect{});
+        x += w;
+    }
+    new_tab_ = Rect{x + 2, kTabTop + 2, kNewTabWidth, kTabStripHeight - kTabTop - 6};
+}
+
+int Chrome::tab_index_at(int x, int y) const {
+    for (size_t i = 0; i < tab_boxes_.size(); i++) {
+        if (contains(tab_boxes_[i], x, y)) return (int)i;
+    }
+    return -1;
+}
+
+void Chrome::draw_tabs(DisplayList& dl, const FontKey& font, FontMetrics& metrics) {
+    FontKey small = font;
+    small.px = 13;
+    for (size_t i = 0; i < tab_boxes_.size() && i < tabs_.size(); i++) {
+        const Rect& box = tab_boxes_[i];
+        bool active = (int)i == active_tab_;
+        if (active) {
+            push_round(dl, Rect{box.x, box.y, box.w, box.h}, kToolbarBg, 8, 0);
+        } else if ((int)i == hovered_tab_) {
+            push_round(dl, Rect{box.x, box.y + 2, box.w, box.h - 6}, kTabHoverBg, 8, 8);
+        }
+        const Rect& close = tab_close_[i];
+        int text_x = box.x + 12;
+        int text_right = (close.w > 0 ? close.x : box.x + box.w) - 4;
+        std::string title = fit_text(tabs_[i], text_right - text_x, small, metrics);
+        push_text(dl, title, text_x, text_top(box, small, metrics), small, active ? kTextColor : kTabTextColor,
+                  metrics);
+        if (close.w > 0) {
+            if ((int)i == hovered_tab_ && hovered_ == Part::TabClose) push_round(dl, close, kButtonHoverBg, 9, 9);
+            push_centered(dl, kCloseGlyph, close, small, kTextColor, metrics);
+        }
+    }
+    if (hovered_ == Part::NewTab) push_round(dl, new_tab_, kTabHoverBg, 6, 6);
+    push_centered(dl, "+", new_tab_, font, kTextColor, metrics);
+}
+
 void Chrome::place_menu() {
     rows_.clear();
     auto add = [&](ChromeAction action, const char* label, const char* keys) {
@@ -218,6 +301,8 @@ void Chrome::place_menu() {
     zoom.zoom_row = true;
     zoom.label = "Zoom";
     rows_.push_back(zoom);
+    rule();
+    add(ChromeAction::NewTab, "New tab", "Ctrl+T");
     rule();
     add(ChromeAction::Find, "Find on page", "Ctrl+F");
     add(ChromeAction::Bookmark, bookmarked_ ? "Remove bookmark" : "Bookmark this page", "Ctrl+D");
@@ -248,6 +333,9 @@ void Chrome::place_menu() {
 }
 
 Chrome::Part Chrome::hit(int x, int y) const {
+    if (contains(new_tab_, x, y)) return Part::NewTab;
+    int tab = tab_index_at(x, y);
+    if (tab >= 0) return contains(tab_close_[tab], x, y) ? Part::TabClose : Part::Tab;
     if (contains(back_, x, y)) return Part::Back;
     if (contains(forward_, x, y)) return Part::Forward;
     if (contains(reload_, x, y)) return Part::Reload;
@@ -352,6 +440,14 @@ ChromeAction Chrome::click(int x, int y, FontMetrics& metrics) {
                 caret_ = caret_at(x, metrics);
             }
             return ChromeAction::None;
+        case Part::Tab:
+            clicked_tab_ = tab_index_at(x, y);
+            return ChromeAction::SelectTab;
+        case Part::TabClose:
+            clicked_tab_ = tab_index_at(x, y);
+            return ChromeAction::CloseTab;
+        case Part::NewTab:
+            return ChromeAction::NewTab;
         case Part::None:
             return ChromeAction::None;
     }
@@ -363,6 +459,11 @@ bool Chrome::hover(int x, int y) {
     int row = in_menu(x, y) ? menu_row_at(x, y) : -1;
     if (row != menu_hover_) {
         menu_hover_ = row;
+        changed = true;
+    }
+    int tab = (y >= 0 && y < kTabStripHeight) ? tab_index_at(x, y) : -1;
+    if (tab != hovered_tab_) {
+        hovered_tab_ = tab;
         changed = true;
     }
     Part part = (y >= 0 && y < kToolbarHeight) ? hit(x, y) : Part::None;
@@ -473,8 +574,10 @@ DisplayList Chrome::build(int width, FontMetrics& metrics) {
 
     DisplayList dl;
     dl.height = kToolbarHeight;
-    push_rect(dl, Rect{0, 0, width, kToolbarHeight}, kToolbarBg);
+    push_rect(dl, Rect{0, 0, width, kTabStripHeight}, kTabStripBg);
+    push_rect(dl, Rect{0, kTabStripHeight, width, kNavBarHeight}, kToolbarBg);
     push_rect(dl, Rect{0, kToolbarHeight - 1, width, 1}, kSeparator);
+    draw_tabs(dl, font, metrics);
 
     auto button = [&](const Rect& r, const char* label, Part part, bool enabled) {
         if (enabled && hovered_ == part) push_rect(dl, r, kButtonHoverBg);

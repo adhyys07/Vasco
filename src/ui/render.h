@@ -19,7 +19,8 @@ public:
  
     void begin_frame();
     void fill_rect(const Rect& rect, uint32_t color);
-    void draw_list(const DisplayList& list, int dx, int dy, const Rect& clip);
+    static constexpr int kSameOffset = -1000000;
+    void draw_list(const DisplayList& list, int dx, int dy, const Rect& clip, int fixed_dy = kSameOffset);
     bool save_screenshot(const std::string& path);
     void end_frame();
     void set_title(const std::string& title);

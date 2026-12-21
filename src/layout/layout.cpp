@@ -13,6 +13,8 @@ constexpr int kMarkerGap = 8;
 constexpr int kCellGap = 8;
 constexpr int kMaxNesting = 24;
 constexpr int kMaxMinHeight = 2000;
+constexpr int kScrollbarWidth = 6;
+constexpr int kUnclipped = 1 << 28;
 const char* const kBullet = "\xE2\x80\xA2";
 
 constexpr int kWidgetPadX = 6;
@@ -136,6 +138,7 @@ struct LineBox {
     std::vector<RectCmd> rects;
     std::vector<TextRun> texts;
     std::vector<WidgetBox> widgets;
+    std::vector<ScrollBox> scrollers;
 };
 
 struct BoxMetrics {
@@ -395,6 +398,78 @@ int fixed_content_height(const ComputedStyle& s, const BoxMetrics& m) {
     return std::clamp(h, 0, kMaxMinHeight);
 }
 
+int max_content_height(const ComputedStyle& s, const BoxMetrics& m) {
+    if (!s.max_height.is_fixed()) return -1;
+    int h = s.max_height.resolve(0);
+    if (s.border_box) h -= m.vertical_inner();
+    return std::max(h, 0);
+}
+
+int visible_height(const ComputedStyle& s, const BoxMetrics& m, int min_h, int natural) {
+    int h = min_h >= 0 ? std::max(natural, min_h) : natural;
+    int cap = min_h;
+    int max_h = max_content_height(s, m);
+    if (max_h >= 0) cap = cap < 0 ? max_h : std::min(cap, max_h);
+    return cap < 0 ? h : std::min(h, cap);
+}
+
+void nudge(RectCmd& r, int dy) {
+    r.y += dy;
+    r.tile_y += dy;
+}
+
+template <typename T>
+void nudge(T& item, int dy) {
+    item.y += dy;
+}
+
+template <typename T>
+void clip_item(T& item, int x, int y, int w, int h) {
+    int l = x - item.x;
+    int t = y - item.y;
+    int r = l + w;
+    int b = t + h;
+    if (item.clip_w >= 0) {
+        l = std::max(l, item.clip_x);
+        t = std::max(t, item.clip_y);
+        r = std::min(r, item.clip_x + item.clip_w);
+        b = std::min(b, item.clip_y + item.clip_h);
+    }
+    item.clip_x = l;
+    item.clip_y = t;
+    item.clip_w = std::max(0, r - l);
+    item.clip_h = std::max(0, b - t);
+}
+
+template <typename T>
+void clip_items(std::vector<T>& items, size_t from, size_t to, int dy, int x, int y, int w, int h) {
+    for (size_t i = from; i < to && i < items.size(); i++) {
+        nudge(items[i], dy);
+        clip_item(items[i], x, y, w, h);
+    }
+}
+
+void scrollbar(int x, int y, int w, int h, int extent, int offset, const Node* node, std::vector<RectCmd>& rects,
+               std::vector<ScrollBox>& scrollers) {
+    ScrollBox box;
+    box.x = x;
+    box.y = y;
+    box.w = w;
+    box.h = h;
+    box.extent = extent;
+    box.offset = offset;
+    box.node = node;
+    scrollers.push_back(box);
+    if (h < 12 || w < kScrollbarWidth + 4) return;
+    int thumb = (int)((long long)h * h / std::max(1, h + extent));
+    thumb = std::clamp(thumb, std::min(h, 20), h);
+    int top = y + (int)((long long)(h - thumb) * offset / std::max(1, extent));
+    RectCmd r = make_rect(x + w - kScrollbarWidth - 2, top + 2, kScrollbarWidth, std::max(4, thumb - 4), 0x000000, node);
+    r.alpha = 100;
+    for (int i = 0; i < 4; i++) r.rx[i] = r.ry[i] = kScrollbarWidth / 2;
+    rects.push_back(r);
+}
+
 struct BlockFrame {
     int saved_left = 0, saved_right = 0;
     int saved_pos_left = 0, saved_pos_right = 0, saved_pos_top = 0, saved_pos_frame = 0;
@@ -405,7 +480,7 @@ struct BlockFrame {
     bool draw_bg = false;
     int x = 0, w = 0, top = 0, content_top = 0;
     size_t rect_index = 0;
-    size_t rect_mark = 0, text_mark = 0, widget_mark = 0;
+    size_t rect_mark = 0, text_mark = 0, widget_mark = 0, scroller_mark = 0;
     int outer_max_right = 0;
     BoxMetrics m;
     const ComputedStyle* style = nullptr;
@@ -430,6 +505,9 @@ public:
           view_right_(std::max(right, left + 1)) {}
 
     void set_view_height(int h) { view_height_ = h; }
+    void set_view_width(int w) { view_width_ = w; }
+    void set_scroll_offsets(const ScrollOffsets* offsets) { scroll_offsets_ = offsets; }
+
 
     DisplayList run_document(const Node* document) {
         if (!document) return std::move(dl_);
@@ -438,6 +516,7 @@ public:
         flush_line();
         settle_anchors(0, view_height_ > 0 ? view_height_ : y_ + pending_space_);
         dl_.height = std::max(y_ + pending_space_, emit_positioned());
+        emit_fixed();
         return std::move(dl_);
     }
 
@@ -471,6 +550,9 @@ private:
     };
     std::vector<Anchor> anchors_;
     int view_height_ = 0;
+    int view_width_ = 0;
+    const ScrollOffsets* scroll_offsets_ = nullptr;
+    std::vector<std::pair<int, LineBox>> fixed_;
     int pos_frame_ = 0;
     int frame_counter_ = 0;
     int y_ = 0;
@@ -485,6 +567,20 @@ private:
     const ComputedStyle* style_of(const Node* node) const {
         auto it = styles_.find(node);
         return it == styles_.end() ? nullptr : &it->second;
+    }
+
+    template <typename F>
+    void each_child(const Node* node, F&& f) const {
+        const ComputedStyle* s = style_of(node);
+        if (s && s->before_node) f(s->before_node.get());
+        for (const auto& c : node->children) f(c.get());
+        if (s && s->after_node) f(s->after_node.get());
+    }
+
+    int scroll_offset(const Node* node) const {
+        if (!scroll_offsets_) return 0;
+        auto it = scroll_offsets_->find(node);
+        return it == scroll_offsets_->end() ? 0 : it->second;
     }
 
     static const Node* child_element(const Node* parent, const char* tag) {
@@ -560,12 +656,12 @@ private:
         } else if (s.display == DisplayKind::Block || s.display == DisplayKind::ListItem) {
             BlockFrame frame = begin_block(node, s);
             if (s.display == DisplayKind::ListItem) add_marker(s, in);
-            for (const auto& child : node->children) visit(child.get(), in);
+            each_child(node, [&](const Node* c) { visit(c, in); });
             end_block(frame);
         } else {
             BoxMetrics m = box_metrics(s, right_ - left_);
             advance(m.margin[3] + m.border[3] + m.padding[3]);
-            for (const auto& child : node->children) visit(child.get(), in);
+            each_child(node, [&](const Node* c) { visit(c, in); });
             advance(m.padding[1] + m.border[1] + m.margin[1]);
         }
 
@@ -619,6 +715,7 @@ private:
         f.rect_mark = dl_.rects.size();
         f.text_mark = dl_.texts.size();
         f.widget_mark = dl_.widgets.size();
+        f.scroller_mark = dl_.scrollers.size();
 
         int cw = right_ - left_;
         f.m = box_metrics(s, cw);
@@ -653,7 +750,8 @@ private:
         }
 
         f.boxed = s.has_background || !s.background_image.url.empty() || s.gradient || s.shadows ||
-                  m.border[0] > 0 || m.border[2] > 0 || m.padding[0] > 0 || m.padding[2] > 0;
+                  m.border[0] > 0 || m.border[2] > 0 || m.padding[0] > 0 || m.padding[2] > 0 ||
+                  s.overflow_hidden || s.overflow_scroll;
         f.draw_bg = s.has_background && s.visible && node != canvas_node_;
         if (sized) {
             int natural_x = left_ + std::max(0, m.margin[3]);
@@ -705,11 +803,24 @@ private:
         if (f.boxed) {
             y_ += pending_space_;
             pending_space_ = 0;
+            int natural = y_ - f.content_top;
             if (min_h >= 0) y_ = std::max(y_, f.content_top + min_h);
+            int extent = 0, offset = 0;
+            if (s.overflow_hidden || s.overflow_scroll) {
+                int visible = visible_height(s, m, min_h, natural);
+                y_ = f.content_top + visible;
+                extent = std::max(0, natural - visible);
+                if (s.overflow_scroll && extent > 0) offset = std::clamp(scroll_offset(f.node), 0, extent);
+                clip_block(f, visible, offset);
+            }
             y_ += m.padding[2] + m.border[2];
             int h = y_ - f.top;
             paint_background(f.node, s, f.x, f.top, f.w, h, f.draw_bg, dl_.rects, f.rect_index);
             border_rects(s, m, f.x, f.top, f.w, h, dl_.rects, f.node);
+            if (s.overflow_scroll && extent > 0) {
+                scrollbar(f.x + m.border[3], f.top + m.border[0], f.w - m.border[3] - m.border[1],
+                          h - m.border[0] - m.border[2], extent, offset, f.node, dl_.rects, dl_.scrollers);
+            }
         } else if (min_h > 0 && y_ < f.content_top + min_h) {
             y_ = f.content_top + min_h;
             pending_space_ = 0;
@@ -740,6 +851,19 @@ private:
         pending_space_ = std::max(pending_space_, std::max(0, m.margin[2]));
     }
 
+    void clip_block(const BlockFrame& f, int visible, int offset) {
+        const ComputedStyle& s = *f.style;
+        const BoxMetrics& m = f.m;
+        int y = f.top + m.border[0];
+        int h = visible + m.padding[0] + m.padding[2];
+        int x = s.overflow_hidden ? f.x + m.border[3] : -kUnclipped;
+        int w = s.overflow_hidden ? f.w - m.border[3] - m.border[1] : 2 * kUnclipped;
+        clip_items(dl_.rects, f.rect_mark, dl_.rects.size(), -offset, x, y, w, h);
+        clip_items(dl_.texts, f.text_mark, dl_.texts.size(), -offset, x, y, w, h);
+        clip_items(dl_.widgets, f.widget_mark, dl_.widgets.size(), -offset, x, y, w, h);
+        for (size_t i = f.scroller_mark; i < dl_.scrollers.size(); i++) dl_.scrollers[i].y -= offset;
+    }
+
     void add_marker(const ComputedStyle& s, const Inline& in) {
         int number = lists_.empty() ? 1 : lists_.back().next++;
         if (s.list_style == ListStyle::None || !in.visible) return;
@@ -760,9 +884,11 @@ private:
         auto child = std::make_unique<LayoutEngine>(styles_, metrics_, focused_, 0, width, depth_ + 1, images_);
         child->lists_ = lists_;
         child->view_height_ = view_height_;
+        child->view_width_ = view_width_;
+        child->scroll_offsets_ = scroll_offsets_;
         child->align_ = s.text_align;
         child->center_blocks_ = s.center_blocks;
-        for (const auto& c : node->children) child->visit(c.get(), in);
+        each_child(node, [&](const Node* c) { child->visit(c, in); });
         child->flush_line();
         if (s.position != Position::Static) child->settle_anchors(0, child->content_height());
         child->emit_positioned();
@@ -831,9 +957,18 @@ private:
 
     LineBox wrap_child(const Node* node, const ComputedStyle& s, const BoxMetrics& m, LayoutEngine& child,
                        int width) {
-        int content_h = child.content_height();
+        int natural = child.content_height();
         int min_h = fixed_content_height(s, m);
-        if (min_h >= 0) content_h = std::max(content_h, min_h);
+        int content_h = min_h >= 0 ? std::max(natural, min_h) : natural;
+        bool clips = s.overflow_hidden || s.overflow_scroll;
+        int extent = 0, offset = 0;
+        if (clips) {
+            content_h = visible_height(s, m, min_h, natural);
+            extent = std::max(0, natural - content_h);
+            if (s.overflow_scroll && extent > 0) offset = std::clamp(scroll_offset(node), 0, extent);
+        }
+        for (auto& entry : child.fixed_) fixed_.push_back(std::move(entry));
+        child.fixed_.clear();
 
         int mt = std::max(0, m.margin[0]);
         int mb = std::max(0, m.margin[2]);
@@ -851,6 +986,7 @@ private:
         b.ascent = child.first_baseline_ >= 0 ? cy + child.first_baseline_ : b.box.h;
 
         paint_background(node, s, ox, mt, box_w, box_h, true, b.rects, b.rects.size());
+        size_t r0 = b.rects.size();
         for (RectCmd r : child.dl_.rects) {
             r.x += cx;
             r.y += cy;
@@ -858,6 +994,8 @@ private:
             r.tile_y += cy;
             b.rects.push_back(r);
         }
+
+        size_t r1 = b.rects.size();
         border_rects(s, m, ox, mt, box_w, box_h, b.rects, node);
         for (TextRun& t : child.dl_.texts) {
             t.x += cx;
@@ -868,6 +1006,24 @@ private:
             w.x += cx;
             w.y += cy;
             b.widgets.push_back(w);
+        }
+        for (ScrollBox sb : child.dl_.scrollers) {
+            sb.x += cx;
+            sb.y += cy - offset;
+            b.scrollers.push_back(sb);
+        }
+        if (clips) {
+            int px = s.overflow_hidden ? ox + m.border[3] : -kUnclipped;
+            int pw = s.overflow_hidden ? box_w - m.border[3] - m.border[1] : 2 * kUnclipped;
+            int py = mt + m.border[0];
+            int ph = content_h + m.padding[0] + m.padding[2];
+            clip_items(b.rects, r0, r1, -offset, px, py, pw, ph);
+            clip_items(b.texts, 0, b.texts.size(), -offset, px, py, pw, ph);
+            clip_items(b.widgets, 0, b.widgets.size(), -offset, px, py, pw, ph);
+            if (s.overflow_scroll && extent > 0) {
+                scrollbar(ox + m.border[3], py, box_w - m.border[3] - m.border[1], ph, extent, offset, node,
+                          b.rects, b.scrollers);
+            }
         }
         apply_effects(s, ox, mt, box_w, box_h, b.rects, 0, b.texts, 0, b.widgets, 0);
         return b;
@@ -910,8 +1066,8 @@ private:
     void layout_positioned(const Node* node, const ComputedStyle& s, const Inline& parent) {
         if (alpha_ <= 0) return;
         bool fixed = s.position == Position::Fixed;
-        int cb_left = fixed ? view_left_ : pos_left_;
-        int cb_right = fixed ? view_right_ : pos_right_;
+        int cb_left = fixed ? 0 : pos_left_;
+        int cb_right = fixed ? (view_width_ > 0 ? view_width_ : view_right_) : pos_right_;
         int cb_top = fixed ? 0 : pos_top_;
         int cw = std::max(1, cb_right - cb_left);
         BoxMetrics m = box_metrics(s, cw);
@@ -964,6 +1120,11 @@ private:
             for (RectCmd& rc : b.rects) rc.alpha = (uint8_t)std::lround(rc.alpha * alpha_);
             for (TextRun& t : b.texts) t.alpha = (uint8_t)std::lround(t.alpha * alpha_);
         }
+        if (fixed) {
+            mark_fixed(b);
+            fixed_.emplace_back(s.z_index, std::move(b));
+            return;
+        }
         if (s.z_index < 0) {
             emit_box(b);
         } else {
@@ -990,6 +1151,30 @@ private:
         positioned_.clear();
         anchors_.clear();
         return bottom;
+    }
+
+    static void mark_fixed(LineBox& b) {
+        b.box.fixed = true;
+        for (RectCmd& r : b.rects) r.fixed = true;
+        for (TextRun& t : b.texts) t.fixed = true;
+        for (WidgetBox& w : b.widgets) w.fixed = true;
+        for (ScrollBox& sb : b.scrollers) sb.fixed = true;
+    }
+
+    void emit_fixed() {
+        std::stable_sort(fixed_.begin(), fixed_.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (auto& entry : fixed_) {
+            LineBox& b = entry.second;
+            int inner = 0;
+            for (const RectCmd& r : b.rects) inner = std::max(inner, r.layer);
+            for (const TextRun& t : b.texts) inner = std::max(inner, t.layer);
+            for (RectCmd& r : b.rects) r.layer += next_layer_;
+            for (TextRun& t : b.texts) t.layer += next_layer_;
+            next_layer_ += inner + 1;
+            emit_box(b);
+        }
+        fixed_.clear();
     }
 
     void settle_anchors(int frame, int bottom_edge) {
@@ -1653,6 +1838,11 @@ private:
             w.y += b.box.y;
             dl_.widgets.push_back(w);
         }
+        for (ScrollBox sb : b.scrollers) {
+            sb.x += b.box.x;
+            sb.y += b.box.y;
+            dl_.scrollers.push_back(sb);
+        }
         if (b.widget) dl_.widgets.push_back(b.box);
     }
 
@@ -1966,8 +2156,10 @@ private:
 
 DisplayList layout_document(const Node* document, const StyleMap& styles, int viewport_width,
                             FontMetrics& metrics, const Node* focused, const ImageMap* images,
-                            int viewport_height) {
+                            int viewport_height, const ScrollOffsets* scroll_offsets) {
     LayoutEngine engine(styles, metrics, focused, 0, std::max(viewport_width, 100), 0, images);
     engine.set_view_height(viewport_height);
+    engine.set_view_width(std::max(viewport_width, 100));
+    engine.set_scroll_offsets(scroll_offsets);
     return engine.run_document(document);
 }

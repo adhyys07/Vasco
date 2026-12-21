@@ -26,6 +26,12 @@ enum class PseudoKind {
     Enabled,
     Not,
     Is,
+    Hover,
+    Active,
+    Focus,
+    FocusWithin,
+    Before,
+    After,
     Never
 };
 
@@ -42,6 +48,7 @@ struct CompoundSelector {
     std::vector<std::string> classes;
     std::vector<AttributeSelector> attributes;
     std::vector<PseudoClass> pseudos;
+    std::string pseudo_element;
 };
 
 struct Selector {

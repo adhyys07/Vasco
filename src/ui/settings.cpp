@@ -92,6 +92,9 @@ const std::vector<SearchEngine>& search_engines() {
         {"google", "Google", "https://www.google.com/search?q=%s"},
         {"bing", "Bing", "https://www.bing.com/search?q=%s"},
         {"wikipedia", "Wikipedia", "https://en.wikipedia.org/w/index.php?search=%s"},
+        {"startpage", "Startpage (Google results)", "https://www.startpage.com/do/search?q=%s"},
+        {"mojeek", "Mojeek", "https://www.mojeek.com/search?q=%s"},
+        {"brave", "Brave Search", "https://search.brave.com/search?q=%s"},
     };
     return engines;
 }
@@ -160,6 +163,8 @@ void Settings::load() {
             show_home_button = value == "1";
         } else if (key == "show_link_preview") {
             show_link_preview = value == "1";
+        } else if (key == "redirect_google") {
+            redirect_google = value == "1";
         }
     }
     if (history.size() > kMaxHistory) {
@@ -178,7 +183,8 @@ void Settings::save() const {
             << "search_engine=" << clean(search_engine) << '\n'
             << "default_zoom=" << default_zoom << '\n'
             << "show_home_button=" << (show_home_button ? 1 : 0) << '\n'
-            << "show_link_preview=" << (show_link_preview ? 1 : 0) << '\n';
+            << "show_link_preview=" << (show_link_preview ? 1 : 0) << '\n'
+            << "redirect_google=" << (redirect_google ? 1 : 0) << '\n';
         for (const auto& zoom : site_zoom) {
             out << "zoom\t" << clean(zoom.first) << '\t' << zoom.second << '\n';
         }

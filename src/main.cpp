@@ -122,6 +122,13 @@ bool is_google_block(const Url& url) {
     return google && url.path.rfind("/sorry/", 0) == 0;
 }
 
+bool is_google_search(const Url& url) {
+    const std::string& h = url.host;
+    bool google = h == "google.com" || h.rfind("google.", 0) == 0 || h.rfind("www.google.", 0) == 0;
+    bool search = url.path == "/search" || url.path.rfind("/search?", 0) == 0;
+    return google && search && query_param(url.path, "tbm").empty() && query_param(url.path, "udm").empty();
+}
+
 // Shown instead of Google's block page, whose reCAPTCHA cannot run here.
 std::string blocked_page(const Url& blocked) {
     std::string next = query_param(blocked.path, "continue");
@@ -533,7 +540,10 @@ std::string settings_page(const Settings& s, const std::string& notice) {
         html += "<option value=\"" + engine.id + "\"" + selected_attr(engine.id == s.search_engine) + ">" +
                 escape_html(engine.name) + "</option>";
     }
-    html += "</select></div><h2>Appearance</h2><div class=\"row\">Default zoom<br><select name=\"zoom\">";
+    html += "</select></div><div class=\"row\"><input type=\"checkbox\" name=\"redirect_google\" value=\"1\"" +
+            checked_attr(s.redirect_google) +
+            "> Send Google searches to this search engine (Google blocks Vasco with a CAPTCHA)</div>"
+            "<h2>Appearance</h2><div class=\"row\">Default zoom<br><select name=\"zoom\">";
     for (int level : zoom_levels()) {
         html += "<option value=\"" + std::to_string(level) + "\"" + selected_attr(level == s.default_zoom) + ">" +
                 std::to_string(level) + "%</option>";
@@ -868,6 +878,16 @@ struct Browser {
               int hop = 0) {
         stop_loading();
         Url url = start;
+        if (!form && settings.redirect_google && settings.search_engine != "google" && is_google_search(url)) {
+            std::string query = query_param(url.path, "q");
+            Url other;
+            std::string other_err;
+            if (!query.empty() && parse_url(settings.search_url(query), other, other_err)) {
+                std::printf("google search sent to %s: %s\n", settings.search_engine.c_str(),
+                            other.to_string().c_str());
+                url = other;
+            }
+        }
         chrome.set_url(url.to_string());
 
         std::string internal;
@@ -2451,6 +2471,7 @@ struct Browser {
             }
             settings.show_home_button = query_param(path, "home_button") == "1";
             settings.show_link_preview = query_param(path, "link_preview") == "1";
+            settings.redirect_google = query_param(path, "redirect_google") == "1";
             chrome.set_show_home(settings.show_home_button);
         }
         if (query_param(path, "clear_history") == "1") {

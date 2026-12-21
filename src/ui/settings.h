@@ -30,6 +30,7 @@ struct Settings {
     int default_zoom = 100;
     bool show_home_button = true;
     bool show_link_preview = true;
+    bool redirect_google = true;
     std::map<std::string, int> site_zoom;
     std::vector<Bookmark> bookmarks;
     std::vector<HistoryEntry> history;

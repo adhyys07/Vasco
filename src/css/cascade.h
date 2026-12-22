@@ -231,6 +231,20 @@ struct ComputedStyle {
     std::shared_ptr<const std::vector<BoxShadow>> shadows;
     ObjectFit object_fit = ObjectFit::Fill;
     std::shared_ptr<const MotionSpec> motion;
+    int font_family = 0;
+    int font_weight = 400;
+    int line_height_mode = 0;
+    float line_height_value = 0;
+    float letter_spacing = 0;
+    bool nowrap = false;
+    bool wrap_anywhere = false;
+    bool break_all = false;
+    bool text_ellipsis = false;
+    int vertical_align = 0;
+    Length vertical_shift;
+    Transform individual;
+    Length origin_x{false, 0, 50};
+    Length origin_y{false, 0, 50};
 
     std::shared_ptr<const CssVariables> variables;
     std::shared_ptr<const std::string> content;

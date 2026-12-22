@@ -57,6 +57,91 @@ for (const name of ['group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 't
 }
 g.console = consoleObject;
 
+if (typeof g.DOMException !== 'function') {
+  class DOMException extends Error {
+    constructor(message = '', name = 'Error') { super(String(message)); this.name = String(name); }
+    get code() { return 0; }
+  }
+  g.DOMException = DOMException;
+}
+
+if (typeof g.TextEncoder !== 'function') {
+  g.TextEncoder = class TextEncoder {
+    get encoding() { return 'utf-8'; }
+    encode(input = '') {
+      const s = String(input);
+      const out = [];
+      for (let i = 0; i < s.length; i++) {
+        let c = s.charCodeAt(i);
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
+          const d = s.charCodeAt(i + 1);
+          if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; }
+          else c = 0xfffd;
+        } else if (c >= 0xd800 && c < 0xe000) {
+          c = 0xfffd;
+        }
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+        else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+        else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+      return new Uint8Array(out);
+    }
+    encodeInto(input, dest) {
+      const bytes = this.encode(input);
+      const n = Math.min(bytes.length, dest.length);
+      dest.set(bytes.subarray(0, n));
+      return { read: String(input).length, written: n };
+    }
+  };
+}
+
+if (typeof g.TextDecoder !== 'function') {
+  g.TextDecoder = class TextDecoder {
+    constructor(label = 'utf-8', options = {}) {
+      const name = String(label).trim().toLowerCase();
+      if (name !== 'utf-8' && name !== 'utf8' && name !== 'unicode-1-1-utf-8') {
+        throw new RangeError('The encoding "' + label + '" is not supported.');
+      }
+      this.fatal = !!options.fatal;
+      this.ignoreBOM = !!options.ignoreBOM;
+    }
+    get encoding() { return 'utf-8'; }
+    decode(input) {
+      if (input == null) return '';
+      const b = input instanceof Uint8Array ? input
+        : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : new Uint8Array(input);
+      let i = 0;
+      if (!this.ignoreBOM && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3;
+      let out = '';
+      const bad = () => {
+        if (this.fatal) throw new TypeError('The encoded data was not valid utf-8.');
+        return 0xfffd;
+      };
+      while (i < b.length) {
+        const c = b[i++];
+        let cp;
+        if (c < 0x80) cp = c;
+        else if (c >= 0xc2 && c < 0xe0 && (b[i] & 0xc0) === 0x80) cp = ((c & 31) << 6) | (b[i++] & 63);
+        else if (c >= 0xe0 && c < 0xf0 && (b[i] & 0xc0) === 0x80 && (b[i + 1] & 0xc0) === 0x80) {
+          cp = ((c & 15) << 12) | ((b[i] & 63) << 6) | (b[i + 1] & 63);
+          i += 2;
+          if (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000)) cp = bad();
+        } else if (c >= 0xf0 && c < 0xf5 && (b[i] & 0xc0) === 0x80 && (b[i + 1] & 0xc0) === 0x80 && (b[i + 2] & 0xc0) === 0x80) {
+          cp = ((c & 7) << 18) | ((b[i] & 63) << 12) | ((b[i + 1] & 63) << 6) | (b[i + 2] & 63);
+          i += 3;
+          if (cp < 0x10000 || cp > 0x10ffff) cp = bad();
+        } else {
+          cp = bad();
+        }
+        out += String.fromCodePoint(cp);
+      }
+      return out;
+    }
+  };
+}
+
 function Node() { throw new TypeError('Illegal constructor'); }
 Node.prototype = NodeProto;
 Object.assign(Node, { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 });
@@ -239,6 +324,12 @@ const nodeMethods = {
   replaceChildren(...items) { while (this.firstChild) this.removeChild(this.firstChild); this.append(...items); },
   hasChildNodes() { return this.firstChild !== null; },
   hasAttributes() { return this.nodeType === 1 && this.getAttributeNames().length > 0; },
+  toggleAttribute(name, force) {
+    const on = force === undefined ? !this.hasAttribute(name) : !!force;
+    if (on) { if (!this.hasAttribute(name)) this.setAttribute(name, ''); }
+    else this.removeAttribute(name);
+    return on;
+  },
   closest(selector) {
     for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(selector)) return n;
     return null;
@@ -454,6 +545,268 @@ g.__vasco_fire = (target, type, bubbles, cancelable) => {
   return event.defaultPrevented;
 };
 
+class AnimationEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init);
+    this.animationName = String(init.animationName ?? '');
+    this.elapsedTime = Number(init.elapsedTime ?? 0);
+    this.pseudoElement = String(init.pseudoElement ?? '');
+  }
+}
+class TransitionEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init);
+    this.propertyName = String(init.propertyName ?? '');
+    this.elapsedTime = Number(init.elapsedTime ?? 0);
+    this.pseudoElement = String(init.pseudoElement ?? '');
+  }
+}
+g.__vasco_fire_motion = (target, type, name, elapsed) => {
+  const event = type.startsWith('animation')
+    ? new AnimationEvent(type, { bubbles: true, animationName: name, elapsedTime: elapsed })
+    : new TransitionEvent(type, { bubbles: true, cancelable: type === 'transitionend', propertyName: name, elapsedTime: elapsed });
+  event.isTrusted = true;
+  dispatch(target, event);
+};
+
+// Web Animations: element.animate() runs in the browser's animation engine, like CSS animations.
+const liveAnimations = new Map();
+const camel = (p) => p.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+const frameCss = (frame) => {
+  const parts = [];
+  for (const [k, v] of Object.entries(frame)) {
+    if (k === 'offset' || k === 'easing' || k === 'composite' || v === null || v === undefined) continue;
+    parts.push(`${k === 'cssFloat' ? 'float' : k === 'cssOffset' ? 'offset' : kebab(k)}: ${v}`);
+  }
+  return parts.join('; ');
+};
+const normalizeKeyframes = (keyframes) => {
+  if (!keyframes) return [];
+  let list;
+  if (Array.isArray(keyframes) || typeof keyframes[Symbol.iterator] === 'function') {
+    list = [...keyframes].map((f) => ({ ...f }));
+  } else {
+    const entries = Object.entries(keyframes);
+    const count = Math.max(1, ...entries.map(([, v]) => (Array.isArray(v) ? v.length : 1)));
+    list = Array.from({ length: count }, () => ({}));
+    for (const [k, v] of entries) {
+      const values = Array.isArray(v) ? v : [v];
+      if (k === 'offset' || k === 'easing') {
+        values.forEach((x, i) => { if (i < count) list[i][k] = x; });
+      } else if (values.length === 1) {
+        list[count - 1][k] = values[0];
+      } else {
+        values.forEach((x, i) => { list[Math.round(i * (count - 1) / (values.length - 1))][k] = x; });
+      }
+    }
+  }
+  const n = list.length;
+  const offsets = list.map((f) => (f.offset === null || f.offset === undefined ? null : Number(f.offset)));
+  if (n === 1 && offsets[0] === null) offsets[0] = 1;
+  if (n > 1 && offsets[0] === null) offsets[0] = 0;
+  if (n > 1 && offsets[n - 1] === null) offsets[n - 1] = 1;
+  for (let i = 0; i < n; i++) {
+    if (offsets[i] !== null) continue;
+    let j = i;
+    while (offsets[j] === null) j++;
+    const from = offsets[i - 1], to = offsets[j];
+    for (let k = i; k < j; k++) offsets[k] = from + (to - from) * (k - i + 1) / (j - i + 1);
+  }
+  return list.map((f, i) => [offsets[i], frameCss(f), f.easing ? String(f.easing) : '']);
+};
+const animationTiming = (options) => {
+  const o = typeof options === 'number' ? { duration: options } : (options || {});
+  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
+  return {
+    duration: Math.max(0, num(o.duration, 0)),
+    delay: num(o.delay, 0),
+    iterations: o.iterations === Infinity ? -1 : Math.max(0, num(o.iterations, 1)),
+    direction: String(o.direction || 'normal'),
+    fill: String(o.fill || 'auto'),
+    easing: String(o.easing || 'linear'),
+  };
+};
+class KeyframeEffect {
+  constructor(target, keyframes, options) {
+    this.target = target ?? null;
+    this.pseudoElement = null;
+    this.composite = 'replace';
+    this._frames = normalizeKeyframes(keyframes);
+    this._timing = animationTiming(options);
+  }
+  getKeyframes() {
+    return this._frames.map(([offset, css, easing]) => {
+      const frame = { offset, easing: easing || 'linear', composite: 'auto' };
+      for (const part of css.split(';')) {
+        const i = part.indexOf(':');
+        if (i > 0) frame[camel(part.slice(0, i).trim())] = part.slice(i + 1).trim();
+      }
+      return frame;
+    });
+  }
+  setKeyframes(keyframes) { this._frames = normalizeKeyframes(keyframes); }
+  getTiming() {
+    const t = this._timing;
+    return { duration: t.duration, delay: t.delay, endDelay: 0, iterations: t.iterations < 0 ? Infinity : t.iterations,
+             direction: t.direction, fill: t.fill, easing: t.easing };
+  }
+  getComputedTiming() {
+    const t = this.getTiming();
+    return { ...t, activeDuration: t.duration * t.iterations, endTime: t.delay + t.duration * t.iterations,
+             localTime: null, progress: null, currentIteration: null };
+  }
+  updateTiming(changes = {}) { this._timing = animationTiming({ ...this.getTiming(), ...changes }); }
+}
+class Animation {
+  constructor(effect = null) {
+    this.effect = effect;
+    this.id = '';
+    this.onfinish = null;
+    this.oncancel = null;
+    this.onremove = null;
+    this.replaceState = 'active';
+    this.pending = false;
+    this.startTime = null;
+    this.timeline = null;
+    this._native = 0;
+    this._state = 'idle';
+    this._rate = 1;
+    this._settled = false;
+    this._fresh();
+  }
+  _fresh() {
+    this.finished = new Promise((resolve, reject) => { this._resolve = resolve; this._reject = reject; });
+    this.finished.catch(() => {});
+    this.ready = Promise.resolve(this);
+  }
+  _start() {
+    const e = this.effect;
+    if (!e || !e.target) return;
+    this._native = V.animate(e.target, JSON.stringify(e._frames), JSON.stringify(e._timing));
+    if (!this._native) return;
+    liveAnimations.set(this._native, this);
+    this.startTime = g.performance.now();
+    if (this._rate !== 1) V.anim_control(this._native, 'rate', this._rate);
+  }
+  _query() { return this._native ? V.anim_state(this._native) : null; }
+  _endTime() {
+    const t = this.effect ? this.effect._timing : null;
+    return t ? t.delay + t.duration * Math.max(0, t.iterations) : 0;
+  }
+  get playState() { const s = this._query(); return s ? s[1] : this._state; }
+  get currentTime() {
+    const s = this._query();
+    if (s) return s[0];
+    return this._state === 'finished' ? this._endTime() : null;
+  }
+  set currentTime(v) { if (this._native) V.anim_control(this._native, 'seek', Number(v) || 0); }
+  get playbackRate() { return this._rate; }
+  set playbackRate(v) {
+    this._rate = Number(v) || 0;
+    if (this._native) V.anim_control(this._native, 'rate', this._rate);
+  }
+  updatePlaybackRate(v) { this.playbackRate = v; }
+  play() {
+    if (this._settled) {
+      this._fresh();
+      this._settled = false;
+    }
+    this._state = 'running';
+    if (this._native) V.anim_control(this._native, 'play', 0);
+    else this._start();
+  }
+  pause() {
+    if (this._native) V.anim_control(this._native, 'pause', 0);
+    else this._state = 'paused';
+  }
+  reverse() {
+    if (this._native) {
+      V.anim_control(this._native, 'reverse', 0);
+      return;
+    }
+    const t = this.effect && this.effect._timing;
+    if (t) {
+      const flip = { normal: 'reverse', reverse: 'normal', alternate: 'alternate-reverse', 'alternate-reverse': 'alternate' };
+      t.direction = flip[t.direction] || 'reverse';
+    }
+    this.play();
+  }
+  finish() {
+    if (this.effect && this.effect._timing.iterations < 0) {
+      throw new g.DOMException('Cannot finish an animation that repeats forever.', 'InvalidStateError');
+    }
+    if (this._native) V.anim_control(this._native, 'finish', 0);
+  }
+  cancel() {
+    const live = this._native !== 0 || this._state !== 'idle';
+    if (this._native) {
+      V.anim_control(this._native, 'cancel', 0);
+      liveAnimations.delete(this._native);
+      this._native = 0;
+    }
+    this._state = 'idle';
+    if (!live) return;
+    this._reject(new g.DOMException('The animation was cancelled.', 'AbortError'));
+    this._settled = false;
+    this._fresh();
+    const event = new Event('cancel');
+    event.currentTime = null;
+    event.timelineTime = g.performance.now();
+    dispatch(this, event);
+  }
+  commitStyles() {
+    const e = this.effect;
+    if (!e || !e.target || !e._frames.length) return;
+    const reversed = /reverse/.test(e._timing.direction);
+    const css = e._frames[reversed ? 0 : e._frames.length - 1][1];
+    for (const part of css.split(';')) {
+      const i = part.indexOf(':');
+      if (i > 0) e.target.style.setProperty(part.slice(0, i).trim(), part.slice(i + 1).trim());
+    }
+  }
+  persist() { this.replaceState = 'persisted'; }
+}
+Object.assign(Animation.prototype, eventTargetMethods);
+g.__vasco_animation_event = (id, type) => {
+  const a = liveAnimations.get(id);
+  if (!a || type !== 'finish') return;
+  const fill = a.effect ? a.effect._timing.fill : 'auto';
+  if (fill !== 'forwards' && fill !== 'both') {
+    liveAnimations.delete(id);
+    a._native = 0;
+  }
+  a._state = 'finished';
+  a._settled = true;
+  a._resolve(a);
+  const event = new Event('finish');
+  event.currentTime = a.currentTime;
+  event.timelineTime = g.performance.now();
+  dispatch(a, event);
+};
+Object.defineProperty(NodeProto, 'animate', {
+  value(keyframes, options) {
+    const animation = new Animation(new KeyframeEffect(this, keyframes, options));
+    if (options && typeof options === 'object' && options.id) animation.id = String(options.id);
+    animation.play();
+    return animation;
+  },
+  writable: true, configurable: true,
+});
+Object.defineProperty(NodeProto, 'getAnimations', {
+  value(options) {
+    const all = [...liveAnimations.values()];
+    if (this === doc) return all;
+    const subtree = !!(options && options.subtree);
+    return all.filter((a) => a.effect && (a.effect.target === this || (subtree && this.contains(a.effect.target))));
+  },
+  writable: true, configurable: true,
+});
+Object.defineProperty(doc, 'timeline', {
+  value: { get currentTime() { return g.performance.now(); } },
+  configurable: true,
+});
+Object.assign(g, { AnimationEvent, TransitionEvent, Animation, KeyframeEffect });
+
 class AbortSignal {
   constructor() { this.aborted = false; this.reason = undefined; this.onabort = null; }
   throwIfAborted() { if (this.aborted) throw this.reason; }
@@ -484,8 +837,27 @@ g.setTimeout = (fn, ms, ...args) => addTimer(fn, ms, args, false);
 g.setInterval = (fn, ms, ...args) => addTimer(fn, ms, args, true);
 g.clearTimeout = (id) => { timers.delete(id); };
 g.clearInterval = g.clearTimeout;
-g.requestAnimationFrame = (fn) => addTimer(() => fn(g.performance.now()), 16, [], false);
-g.cancelAnimationFrame = g.clearTimeout;
+// Animation frames: every callback queued before the next 16 ms tick runs in that one frame,
+// with the same timestamp, and the browser paints after it.
+let frameCallbacks = new Map();
+let nextFrameHandle = 1;
+let frameTimer = 0;
+const runFrame = () => {
+  frameTimer = 0;
+  const callbacks = frameCallbacks;
+  frameCallbacks = new Map();
+  const now = g.performance.now();
+  for (const fn of callbacks.values()) {
+    try { fn(now); } catch (e) { report(e); }
+  }
+};
+g.requestAnimationFrame = (fn) => {
+  const handle = nextFrameHandle++;
+  frameCallbacks.set(handle, fn);
+  if (!frameTimer) frameTimer = addTimer(runFrame, 16 - ((Date.now() - startTime) % 16), [], false);
+  return handle;
+};
+g.cancelAnimationFrame = (handle) => { frameCallbacks.delete(handle); };
 g.requestIdleCallback = (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 10 }), 1, [], false);
 g.cancelIdleCallback = g.clearTimeout;
 if (typeof g.queueMicrotask !== 'function') g.queueMicrotask = (fn) => { Promise.resolve().then(fn); };
@@ -587,18 +959,89 @@ class URL {
 if (typeof g.URLSearchParams !== 'function') g.URLSearchParams = URLSearchParams;
 if (typeof g.URL !== 'function') g.URL = URL;
 
-class Storage {
-  constructor() { Object.defineProperty(this, '_items', { value: new Map() }); }
-  getItem(k) { const v = this._items.get(String(k)); return v === undefined ? null : v; }
-  setItem(k, v) { this._items.set(String(k), String(v)); }
-  removeItem(k) { this._items.delete(String(k)); }
-  clear() { this._items.clear(); }
-  key(i) { return [...this._items.keys()][i] ?? null; }
-  get length() { return this._items.size; }
-}
+function Storage() { throw new TypeError('Illegal constructor'); }
+const storageQuota = 5 * 1024 * 1024;
+// localStorage is saved per origin by the browser (once per task, not on every setItem);
+// sessionStorage lives as long as the page.
+const makeStorage = (persist) => {
+  const items = new Map();
+  let size = 0;
+  if (persist) {
+    try {
+      const saved = V.storage_load();
+      if (saved) {
+        for (const [k, v] of Object.entries(JSON.parse(saved))) {
+          items.set(k, String(v));
+          size += k.length + String(v).length;
+        }
+      }
+    } catch (e) {}
+  }
+  let queued = false;
+  const save = () => {
+    queued = false;
+    try { V.storage_save(JSON.stringify(Object.fromEntries(items))); } catch (e) { report(e); }
+  };
+  const changed = () => {
+    if (!persist || queued) return;
+    queued = true;
+    Promise.resolve().then(save);
+  };
+  const api = {
+    getItem(k) { const v = items.get(String(k)); return v === undefined ? null : v; },
+    setItem(k, v) {
+      k = String(k);
+      v = String(v);
+      const old = items.get(k);
+      const next = size - (old === undefined ? 0 : k.length + old.length) + k.length + v.length;
+      if (next > storageQuota) throw new g.DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      items.set(k, v);
+      size = next;
+      changed();
+    },
+    removeItem(k) {
+      k = String(k);
+      const old = items.get(k);
+      if (old === undefined) return;
+      items.delete(k);
+      size -= k.length + old.length;
+      changed();
+    },
+    clear() {
+      if (!items.size) return;
+      items.clear();
+      size = 0;
+      changed();
+    },
+    key(i) { return [...items.keys()][i] ?? null; },
+    get length() { return items.size; },
+  };
+  const own = (p) => typeof p === 'string' && Object.prototype.hasOwnProperty.call(api, p);
+  return new Proxy(Object.create(Storage.prototype), {
+    get(t, p) {
+      if (own(p)) return api[p];
+      if (typeof p === 'string' && items.has(p)) return items.get(p);
+      return Reflect.get(t, p);
+    },
+    set(t, p, v) {
+      if (typeof p === 'string' && !own(p)) api.setItem(p, v);
+      return true;
+    },
+    deleteProperty(t, p) {
+      if (typeof p === 'string') api.removeItem(p);
+      return true;
+    },
+    has(t, p) { return own(p) || (typeof p === 'string' && items.has(p)); },
+    ownKeys() { return [...items.keys()]; },
+    getOwnPropertyDescriptor(t, p) {
+      if (typeof p !== 'string' || !items.has(p)) return undefined;
+      return { value: items.get(p), enumerable: true, configurable: true, writable: true };
+    },
+  });
+};
 g.Storage = Storage;
-g.localStorage = new Storage();
-g.sessionStorage = new Storage();
+g.localStorage = makeStorage(true);
+g.sessionStorage = makeStorage(false);
 
 g.navigator = {
   userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Vasco/0.1',

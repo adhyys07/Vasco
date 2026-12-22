@@ -12,12 +12,15 @@
 #include <unordered_set>
 #include <vector>
 
+#include "css/animation.h"
 #include "css/cascade.h"
 #include "css/css.h"
 #include "dom/html.h"
+#include "ext/json.h"
 #include "js/prelude.h"
 #include "layout/style.h"
 #include "net/http.h"
+#include "net/storage.h"
 #include "ext/extensions.h"
 
 struct JsState;
@@ -36,6 +39,7 @@ struct JsState {
     World* world = nullptr;
     std::vector<std::unique_ptr<World>> worlds;
     ExtensionManager* extensions = nullptr;
+    Animator* animator = nullptr;
     std::string phase = "loading";
     Node* document = nullptr;
     Url url;
@@ -46,6 +50,11 @@ struct JsState {
     std::deque<Node*> pending_scripts;
     bool running_scripts = false;
     int script_budget = 40;
+    int module_budget = 300;
+    int inline_modules = 0;
+    bool modules_started = false;
+    std::deque<Node*> deferred_modules;
+    std::vector<std::pair<std::string, std::string>> import_map;
     bool dirty = false;
     bool sheets_dirty = false;
     bool has_navigation = false;
@@ -74,6 +83,12 @@ struct JsState {
     void queue_scripts(Node* node);
     void run_pending_scripts();
     void run_script(Node* script);
+    void run_module(Node* script);
+    void run_deferred_modules();
+    void read_import_map(const std::string& text);
+    bool resolve_specifier(const Url& base, const std::string& spec, std::string& out);
+    JSValue compile_module(JSContext* context, const std::string& code, const std::string& name,
+                           const std::string& meta_url);
     void set_current_script(Node* script);
     bool fetch(const Url& target, HttpResponse& response, Url& final_url, std::string& err);
     void inject(const std::vector<InjectedScript>& scripts, RunAt when);
@@ -606,6 +621,67 @@ const ApiFunction kApi[] = {
          return JS_UNDEFINED;
      }},
     {"resolve", 2, api_resolve},
+    {"animate", 3, API_FN {
+         JsState* S = state_of(ctx);
+         Node* node = argc > 0 ? S->unwrap(argv[0]) : nullptr;
+         Json frames, timing;
+         std::string err;
+         if (!S->animator || !node || !parse_json(arg(ctx, argc, argv, 1), frames, err) || !frames.is_array()) {
+             return JS_NewInt32(ctx, 0);
+         }
+         parse_json(arg(ctx, argc, argv, 2), timing, err);
+         std::vector<Animator::ScriptFrame> list;
+         for (const Json& f : frames.items) {
+             if (!f.is_array() || f.items.size() < 2) continue;
+             Animator::ScriptFrame frame;
+             frame.offset = (float)f.items[0].number;
+             frame.css = f.items[1].text;
+             if (f.items.size() > 2) frame.easing = f.items[2].text;
+             list.push_back(std::move(frame));
+         }
+         auto number = [&](const char* key, double fallback) {
+             const Json* v = timing.is_object() ? timing.get(key) : nullptr;
+             return v && v->type == Json::Type::Number ? v->number : fallback;
+         };
+         Animator::ScriptTiming t;
+         t.duration = number("duration", 0);
+         t.delay = number("delay", 0);
+         t.iterations = number("iterations", 1);
+         t.direction = timing.string_or("direction", "normal");
+         t.fill = timing.string_or("fill", "auto");
+         t.easing = timing.string_or("easing", "linear");
+         return JS_NewInt32(ctx, S->animator->script_animate(node, list, t, animation_clock_ms()));
+     }},
+    {"anim_control", 3, API_FN {
+         JsState* S = state_of(ctx);
+         int32_t id = 0;
+         double value = 0;
+         if (argc > 0) JS_ToInt32(ctx, &id, argv[0]);
+         if (argc > 2) JS_ToFloat64(ctx, &value, argv[2]);
+         if (S->animator) S->animator->script_control(id, arg(ctx, argc, argv, 1), value, animation_clock_ms());
+         return JS_UNDEFINED;
+     }},
+    {"anim_state", 1, API_FN {
+         JsState* S = state_of(ctx);
+         int32_t id = 0;
+         if (argc > 0) JS_ToInt32(ctx, &id, argv[0]);
+         double current = 0;
+         std::string state;
+         if (!S->animator || !S->animator->script_state(id, animation_clock_ms(), current, state)) return JS_NULL;
+         JSValue out = JS_NewArray(ctx);
+         JS_SetPropertyUint32(ctx, out, 0, JS_NewFloat64(ctx, current));
+         JS_SetPropertyUint32(ctx, out, 1, str(ctx, state));
+         return out;
+     }},
+    {"storage_load", 0, API_FN {
+         JsState* S = state_of(ctx);
+         return str(ctx, local_storage_load(storage_origin(S->url)));
+     }},
+    {"storage_save", 1, API_FN {
+         JsState* S = state_of(ctx);
+         local_storage_save(storage_origin(S->url), arg(ctx, argc, argv, 0));
+         return JS_UNDEFINED;
+     }},
     {"http", 4, api_http},
     {"viewport", 0, API_FN {
          JsState* S = state_of(ctx);
@@ -694,6 +770,52 @@ World* JsState::find_world(const std::string& extension, const std::string& role
     return nullptr;
 }
 
+// Module specifiers resolve against the importing module's URL. Classic scripts are named
+// "<url> (inline script)", so that suffix is dropped before resolving.
+static char* normalize_module(JSContext* ctx, const char* base_name, const char* name, void* opaque) {
+    JsState* S = static_cast<JsState*>(opaque);
+    std::string base = base_name ? base_name : "";
+    size_t cut = base.find(" (");
+    if (cut != std::string::npos) base.erase(cut);
+    Url base_url;
+    std::string err;
+    if (base.empty() || !parse_url(base, base_url, err)) base_url = S->url;
+    std::string resolved;
+    if (!S->resolve_specifier(base_url, name, resolved)) {
+        JS_ThrowTypeError(ctx, "Failed to resolve module specifier \"%s\"", name);
+        return nullptr;
+    }
+    return js_strdup(ctx, resolved.c_str());
+}
+
+static JSModuleDef* load_module(JSContext* ctx, const char* name, void* opaque) {
+    JsState* S = static_cast<JsState*>(opaque);
+    Url target;
+    std::string err;
+    if (!parse_url(name, target, err)) {
+        JS_ThrowReferenceError(ctx, "could not load module '%s': %s", name, err.c_str());
+        return nullptr;
+    }
+    if (S->module_budget <= 0) {
+        JS_ThrowReferenceError(ctx, "module limit reached, skipped '%s'", name);
+        return nullptr;
+    }
+    S->module_budget--;
+    HttpResponse response;
+    Url final_url;
+    if (!S->fetch(target, response, final_url, err) || response.status >= 400) {
+        std::string reason = err.empty() ? "HTTP " + std::to_string(response.status) : err;
+        JS_ThrowReferenceError(ctx, "could not load module '%s': %s", name, reason.c_str());
+        return nullptr;
+    }
+    std::printf("js: module %s (%zu bytes)\n", name, response.body.size());
+    JSValue func = S->compile_module(ctx, response.body, name, final_url.to_string());
+    if (JS_IsException(func)) return nullptr;
+    JSModuleDef* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func));
+    JS_FreeValue(ctx, func);
+    return m;
+}
+
 bool JsState::init(Node* doc, const Url& page_url, int width, int height, const std::string& extension,
                    const std::string& role) {
     document = doc;
@@ -710,6 +832,7 @@ bool JsState::init(Node* doc, const Url& page_url, int width, int height, const 
     JSClassDef node_class{};
     node_class.class_name = "Node";
     if (JS_NewClass(rt, g_node_class, &node_class) < 0) return false;
+    JS_SetModuleLoaderFunc(rt, normalize_module, load_module, this);
     return create_world(extension, role) != nullptr;
 }
 
@@ -928,14 +1051,27 @@ void JsState::run_pending_scripts() {
 void JsState::run_script(Node* script) {
     if (!connected(script)) return;
     std::string type = lower(trim(script->attr("type")));
+    if (type == "importmap") {
+        std::string text;
+        collect_text(script, text);
+        read_import_map(text);
+        return;
+    }
     if (type == "module") {
-        std::printf("js: module scripts are not supported, skipped one\n");
+        // Modules behave like deferred scripts: they wait until the classic scripts have run,
+        // unless they are async or the page has finished parsing.
+        if (phase == "loading" && !modules_started && !script->attrs.count("async")) {
+            deferred_modules.push_back(script);
+            return;
+        }
+        run_module(script);
         return;
     }
     static const char* const kClassicTypes[] = {"", "text/javascript", "application/javascript",
                                                 "application/ecmascript", "text/ecmascript",
                                                 "application/x-javascript", "text/jscript"};
     if (std::find(std::begin(kClassicTypes), std::end(kClassicTypes), type) == std::end(kClassicTypes)) return;
+    if (script->attrs.count("nomodule")) return;
 
     std::string src = trim(script->attr("src"));
     std::string code;
@@ -972,6 +1108,140 @@ void JsState::run_script(Node* script) {
     evaluate(worlds.front().get(), code, name);
     set_current_script(nullptr);
     if (!src.empty()) fire(script, "load", false, false);
+}
+
+void JsState::run_module(Node* script) {
+    if (!connected(script)) return;
+    std::string src = trim(script->attr("src"));
+    std::string code;
+    std::string name = url.to_string() + "#module-" + std::to_string(++inline_modules);
+    if (!src.empty()) {
+        // An external module is entered through a one-line stub so that it goes through the
+        // loader and shares one instance with every other import of the same URL.
+        Url target;
+        std::string err;
+        if (!resolve_url(url, src, target, err)) {
+            std::printf("js: bad module url %s: %s\n", src.c_str(), err.c_str());
+            fire(script, "error", false, false);
+            return;
+        }
+        code = "import " + json_quote(target.to_string()) + ";";
+    } else {
+        collect_text(script, code);
+    }
+
+    World* w = worlds.front().get();
+    set_current_script(nullptr);
+    use(w);
+    arm_deadline();
+    bool ok = false;
+    JSValue func = compile_module(ctx, code, name, url.to_string());
+    if (JS_IsException(func)) {
+        report_exception();
+    } else {
+        JSValue result = JS_EvalFunction(ctx, func);
+        use(w);
+        if (JS_IsException(result)) {
+            report_exception();
+        } else {
+            finish_entry();
+            use(w);
+            if (JS_PromiseState(ctx, result) == JS_PROMISE_REJECTED) {
+                JS_Throw(ctx, JS_PromiseResult(ctx, result));
+                report_exception();
+            } else {
+                ok = true;
+            }
+        }
+        JS_FreeValue(ctx, result);
+    }
+    finish_entry();
+    if (!src.empty()) fire(script, ok ? "load" : "error", false, false);
+}
+
+void JsState::run_deferred_modules() {
+    modules_started = true;
+    while (!deferred_modules.empty()) {
+        Node* script = deferred_modules.front();
+        deferred_modules.pop_front();
+        run_module(script);
+    }
+}
+
+JSValue JsState::compile_module(JSContext* context, const std::string& code, const std::string& name,
+                                const std::string& meta_url) {
+    JSValue func = JS_Eval(context, code.c_str(), code.size(), name.c_str(),
+                           JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(func)) return func;
+    JSModuleDef* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func));
+    JSValue meta = JS_GetImportMeta(context, m);
+    if (JS_IsException(meta)) {
+        JS_FreeValue(context, JS_GetException(context));
+    } else {
+        JS_DefinePropertyValueStr(context, meta, "url", str(context, meta_url), JS_PROP_C_W_E);
+        JS_FreeValue(context, meta);
+    }
+    return func;
+}
+
+static bool url_like(const std::string& spec) {
+    return spec.rfind("/", 0) == 0 || spec.rfind("./", 0) == 0 || spec.rfind("../", 0) == 0;
+}
+
+void JsState::read_import_map(const std::string& text) {
+    Json root;
+    std::string err;
+    if (!parse_json(text, root, err) || !root.is_object()) {
+        std::printf("js: ignored an import map that is not valid JSON: %s\n", err.c_str());
+        return;
+    }
+    const Json* imports = root.get("imports");
+    if (!imports || !imports->is_object()) return;
+    for (size_t i = 0; i < imports->keys.size() && i < imports->items.size(); i++) {
+        const Json& value = imports->items[i];
+        std::string key = imports->keys[i];
+        if (key.empty() || !value.is_string()) continue;
+        Url target;
+        if (!resolve_url(url, value.text, target, err)) continue;
+        std::string mapped = target.to_string();
+        if (key.back() == '/' && mapped.back() != '/') continue;
+        Url parsed;
+        if (url_like(key) && resolve_url(url, key, parsed, err)) key = parsed.to_string();
+        import_map.emplace_back(key, mapped);
+    }
+}
+
+bool JsState::resolve_specifier(const Url& base, const std::string& spec, std::string& out) {
+    std::string err;
+    std::string key = spec;
+    bool is_url = false;
+    Url parsed;
+    if (url_like(spec)) {
+        if (!resolve_url(base, spec, parsed, err)) return false;
+        key = parsed.to_string();
+        is_url = true;
+    } else if (spec.find("://") != std::string::npos && parse_url(spec, parsed, err)) {
+        key = parsed.to_string();
+        is_url = true;
+    }
+    const std::pair<std::string, std::string>* best = nullptr;
+    for (const auto& entry : import_map) {
+        const std::string& k = entry.first;
+        if (k == key) {
+            best = &entry;
+            break;
+        }
+        if (k.back() == '/' && key.compare(0, k.size(), k) == 0 && (!best || k.size() > best->first.size())) {
+            best = &entry;
+        }
+    }
+    if (best) {
+        out = best->second + key.substr(best->first.size());
+        return true;
+    }
+    if (!is_url) return false;
+    out = key;
+    return true;
 }
 
 void JsState::set_current_script(Node* script) {
@@ -1101,6 +1371,11 @@ JsEngine::~JsEngine() = default;
 
 void JsEngine::set_extensions(ExtensionManager* extensions) { extensions_ = extensions; }
 
+void JsEngine::set_animator(Animator* animator) {
+    animator_ = animator;
+    if (state_) state_->animator = animator;
+}
+
 void JsEngine::reset() { state_.reset(); }
 
 void JsEngine::start(Node* document, const Url& url, int viewport_width, int viewport_height,
@@ -1115,6 +1390,7 @@ void JsEngine::start(Node* document, const Url& url, int viewport_width, int vie
     }
     auto state = std::make_unique<JsState>();
     state->extensions = extensions_;
+    state->animator = animator_;
     if (!state->init(document, url, viewport_width, viewport_height, main_extension, main_role)) {
         std::printf("js: the JavaScript engine could not start\n");
         return;
@@ -1126,6 +1402,7 @@ void JsEngine::start(Node* document, const Url& url, int viewport_width, int vie
     S.inject(injected, RunAt::Start);
     S.queue_scripts(document);
     S.run_pending_scripts();
+    S.run_deferred_modules();
     S.inject(injected, RunAt::End);
     S.ready("interactive");
     S.ready("complete");
@@ -1141,6 +1418,36 @@ void JsEngine::set_viewport(int width, int height) {
 bool JsEngine::fire(const Node* target, const std::string& type, bool bubbles, bool cancelable) {
     if (!state_ || !target) return false;
     return state_->fire(const_cast<Node*>(target), type, bubbles, cancelable);
+}
+
+void JsEngine::fire_motion(const Node* target, const std::string& type, const std::string& name, double elapsed_s) {
+    if (!state_ || !target) return;
+    JsState& S = *state_;
+    if (!S.connected(target)) return;
+    for (size_t i = 0; i < S.worlds.size(); i++) {
+        World* w = S.worlds[i].get();
+        S.use(w);
+        JSValue args[4] = {S.wrap(const_cast<Node*>(target)), str(w->ctx, type), str(w->ctx, name),
+                           JS_NewFloat64(w->ctx, elapsed_s)};
+        JSValue result = S.call_global(w, "__vasco_fire_motion", 4, args);
+        JS_FreeValue(w->ctx, result);
+        for (JSValue& value : args) JS_FreeValue(w->ctx, value);
+    }
+    S.finish_entry();
+}
+
+void JsEngine::animation_event(int id, const std::string& type) {
+    if (!state_) return;
+    JsState& S = *state_;
+    for (size_t i = 0; i < S.worlds.size(); i++) {
+        World* w = S.worlds[i].get();
+        S.use(w);
+        JSValue args[2] = {JS_NewInt32(w->ctx, id), str(w->ctx, type)};
+        JSValue result = S.call_global(w, "__vasco_animation_event", 2, args);
+        JS_FreeValue(w->ctx, result);
+        for (JSValue& value : args) JS_FreeValue(w->ctx, value);
+    }
+    S.finish_entry();
 }
 
 void JsEngine::run_code(const std::string& code, const std::string& name) {

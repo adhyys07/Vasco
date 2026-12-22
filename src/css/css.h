@@ -84,10 +84,19 @@ struct CssImport {
     std::string media;
 };
 
+struct FontFaceRule {
+    std::string family;
+    std::string src;
+    std::string weight;
+    std::string style;
+    std::string unicode_range;
+};
+
 struct Stylesheet {
     std::vector<StyleRule> rules;
     std::vector<CssImport> imports;
     std::vector<KeyframesRule> keyframes;
+    std::vector<FontFaceRule> font_faces;
 };
 
 Stylesheet parse_stylesheet(const std::string& css);

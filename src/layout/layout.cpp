@@ -120,6 +120,10 @@ struct Inline {
     uint32_t bg = 0xFFFFFF;
     const Node* element = nullptr;
     float alpha = 1;
+    int line_h = -1;
+    int shift = 0;
+    bool nowrap = false;
+    bool break_words = false;
 };
 
 uint8_t to_alpha(float a) {
@@ -338,7 +342,7 @@ void apply_effects(const ComputedStyle& s, int bx, int by, int bw, int bh, std::
                    size_t r0, std::vector<TextRun>& texts, size_t t0, std::vector<WidgetBox>& widgets,
                    size_t w0) {
     bool fade = s.opacity < 1;
-    bool moved = !s.transform.none;
+    bool moved = !s.transform.none || !s.individual.none;
     if (!fade && !moved) return;
 
     if (fade) {
@@ -352,15 +356,17 @@ void apply_effects(const ComputedStyle& s, int bx, int by, int bw, int bh, std::
     if (!moved) return;
 
     const Transform& t = s.transform;
-    double cx = bx + bw / 2.0;
-    double cy = by + bh / 2.0;
-    double sx = t.scale_x;
-    double sy = t.scale_y;
-    double rad = t.rotate_deg * 3.14159265358979323846 / 180.0;
+    const Transform& u = s.individual;
+    double cx = bx + s.origin_x.resolve(bw);
+    double cy = by + s.origin_y.resolve(bh);
+    double sx = t.scale_x * u.scale_x;
+    double sy = t.scale_y * u.scale_y;
+    float angle = t.rotate_deg + u.rotate_deg;
+    double rad = angle * 3.14159265358979323846 / 180.0;
     double cosa = std::cos(rad);
     double sina = std::sin(rad);
-    double tx = t.translate_x.resolve(bw);
-    double ty = t.translate_y.resolve(bh);
+    double tx = t.translate_x.resolve(bw) + u.translate_x.resolve(bw);
+    double ty = t.translate_y.resolve(bh) + u.translate_y.resolve(bh);
 
     for (size_t i = r0; i < rects.size(); i++) {
         RectCmd& r = rects[i];
@@ -377,14 +383,14 @@ void apply_effects(const ComputedStyle& s, int bx, int by, int bw, int bh, std::
             r.tile_h = tile.h;
         }
         transform_box(r, cx, cy, sx, sy, cosa, sina, tx, ty);
-        r.angle += t.rotate_deg;
+        r.angle += angle;
     }
     for (size_t i = t0; i < texts.size(); i++) {
         TextRun& run = texts[i];
         transform_box(run, cx, cy, sx, sy, cosa, sina, tx, ty);
         run.scale_x *= (float)std::fabs(sx);
         run.scale_y *= (float)std::fabs(sy);
-        run.angle += t.rotate_deg;
+        run.angle += angle;
     }
     for (size_t i = w0; i < widgets.size(); i++) {
         transform_box(widgets[i], cx, cy, sx, sy, cosa, sina, tx, ty);
@@ -476,6 +482,7 @@ struct BlockFrame {
     float saved_alpha = 1;
     TextAlign saved_align = TextAlign::Left;
     bool saved_center = false;
+    bool saved_ellipsis = false;
     bool boxed = false;
     bool draw_bg = false;
     int x = 0, w = 0, top = 0, content_top = 0;
@@ -564,6 +571,7 @@ private:
     int first_baseline_ = -1;
     bool needs_relayout_ = false;
     bool positioned_child_ = false;
+    bool ellipsis_ = false;
 
     const ComputedStyle* style_of(const Node* node) const {
         auto it = styles_.find(node);
@@ -674,12 +682,27 @@ private:
         if (is_list) lists_.pop_back();
     }
 
+    static int text_shift(const ComputedStyle& s, int parent_px) {
+        if (s.vertical_align == 1) return -(parent_px / 5 + 1);
+        if (s.vertical_align == 2) return parent_px / 3 + 1;
+        if (s.vertical_align == 8) return s.vertical_shift.resolve(parent_px);
+        return 0;
+    }
+
     Inline inline_for(const Node* node, const ComputedStyle& s, const Inline& parent) {
         Inline in = parent;
         in.font.px = s.font_px;
         in.font.bold = s.bold;
         in.font.italic = s.italic;
         in.font.mono = s.mono;
+        in.font.family = s.font_family;
+        in.font.weight = s.font_weight;
+        in.font.spacing = s.letter_spacing;
+        in.line_h = s.line_height_mode == 1   ? (int)std::lround(s.line_height_value)
+                    : s.line_height_mode == 2 ? (int)std::lround(s.line_height_value * s.font_px)
+                                              : -1;
+        in.nowrap = s.nowrap;
+        in.break_words = s.wrap_anywhere || s.break_all;
         in.color = s.color;
         in.underline = s.underline;
         in.pre = s.pre;
@@ -690,6 +713,7 @@ private:
 
         bool inline_level = s.display == DisplayKind::Inline && !s.atomic;
         if (inline_level) in.alpha = parent.alpha * std::max(0.0f, s.opacity);
+        in.shift = inline_level ? parent.shift + text_shift(s, parent.font.px) : 0;
         if (!inline_level) {
             in.has_bg = false;
         } else if (s.has_background) {
@@ -790,6 +814,8 @@ private:
         cursor_x_ = left_;
         align_ = s.text_align;
         center_blocks_ = s.center_blocks;
+        f.saved_ellipsis = ellipsis_;
+        ellipsis_ = s.text_ellipsis && (s.overflow_hidden || s.overflow_scroll);
         if (s.position != Position::Static) {
             pos_left_ = x + m.border[3];
             pos_right_ = x + box_w - m.border[1];
@@ -848,6 +874,7 @@ private:
         right_ = f.saved_right;
         align_ = f.saved_align;
         center_blocks_ = f.saved_center;
+        ellipsis_ = f.saved_ellipsis;
         pos_left_ = f.saved_pos_left;
         pos_right_ = f.saved_pos_right;
         pos_top_ = f.saved_pos_top;
@@ -894,6 +921,7 @@ private:
         child->scroll_offsets_ = scroll_offsets_;
         child->align_ = s.text_align;
         child->center_blocks_ = s.center_blocks;
+        child->ellipsis_ = s.text_ellipsis && (s.overflow_hidden || s.overflow_scroll);
         child->visit_children(node, s, in);
         child->flush_line();
         if (s.position != Position::Static) child->settle_anchors(0, child->content_height());
@@ -2010,10 +2038,43 @@ private:
     }
 
     void add_word(const std::string& word, const Inline& in) {
-        bool line_has_words = line_has_content();
         int w = metrics_.measure(word, in.font);
+        if (in.break_words && w > right_ - left_ && word.size() > 1) {
+            break_word(word, in);
+            return;
+        }
+        place_word(word, w, in);
+    }
+
+    void break_word(const std::string& word, const Inline& in) {
+        size_t i = 0;
+        while (i < word.size()) {
+            int space = (space_pending_ && line_has_content()) ? metrics_.measure(" ", in.font) : 0;
+            int room = right_ - cursor_x_ - space;
+            size_t end = i;
+            int w = 0;
+            while (end < word.size()) {
+                size_t next = end + 1;
+                while (next < word.size() && ((unsigned char)word[next] & 0xC0) == 0x80) next++;
+                int next_w = metrics_.measure(word.substr(i, next - i), in.font);
+                if (next_w > room && end > i) break;
+                w = next_w;
+                end = next;
+            }
+            if (w > room && line_has_content()) {
+                flush_line();
+                continue;
+            }
+            place_word(word.substr(i, end - i), w, in);
+            i = end;
+            if (i < word.size()) flush_line();
+        }
+    }
+
+    void place_word(const std::string& word, int w, const Inline& in) {
+        bool line_has_words = line_has_content();
         int space = (space_pending_ && line_has_words) ? metrics_.measure(" ", in.font) : 0;
-        if (line_has_words && cursor_x_ + space + w > right_) {
+        if (line_has_words && !in.nowrap && cursor_x_ + space + w > right_) {
             flush_line();
             space = 0;
         }
@@ -2035,8 +2096,7 @@ private:
     }
 
     static bool same_style(const TextRun& run, const Inline& in) {
-        return run.font.px == in.font.px && run.font.bold == in.font.bold &&
-               run.font.italic == in.font.italic && run.font.mono == in.font.mono &&
+        return run.font == in.font && run.line_h == in.line_h && run.shift == in.shift &&
                run.color == in.color && run.underline == in.underline && run.href == in.href &&
                run.hidden == !in.visible && run.has_background == in.has_bg &&
                run.node == in.element && run.alpha == to_alpha(in.alpha) &&
@@ -2138,6 +2198,8 @@ private:
         font.bold = s.bold;
         font.italic = s.italic;
         font.mono = s.mono;
+        font.family = s.font_family;
+        font.weight = s.font_weight;
         return font;
     }
 
@@ -2585,7 +2647,7 @@ private:
             flush_line(true);
             return;
         }
-        y_ += pending_space_ + metrics_.line_height(in.font);
+        y_ += pending_space_ + (in.line_h >= 0 ? in.line_h : metrics_.line_height(in.font));
         pending_space_ = 0;
         cursor_x_ = left_;
         space_pending_ = false;
@@ -2605,6 +2667,8 @@ private:
         run.href = in.href;
         run.node = in.element;
         run.alpha = to_alpha(in.alpha);
+        run.line_h = in.line_h;
+        run.shift = in.shift;
         line_.push_back(std::move(run));
     }
 
@@ -2638,11 +2702,70 @@ private:
         return floats_w;
     }
 
+    void align_box(LineBox& b) const {
+        const Node* node = b.box.node;
+        const ComputedStyle* s = node ? style_of(node) : nullptr;
+        if (!s || s->vertical_align == 0 || s->table_cell || s->flex_item) return;
+        const ComputedStyle* p = node->parent ? style_of(node->parent) : nullptr;
+        int px = p ? p->font_px : kBaseFontPx;
+        int h = b.box.h;
+        switch (s->vertical_align) {
+            case 1: b.ascent -= px / 5 + 1; break;
+            case 2: b.ascent += px / 3 + 1; break;
+            case 3: b.ascent = h / 2 + px * 26 / 100; break;
+            case 4: case 5: b.ascent = px * 9 / 10; break;
+            case 6: case 7: b.ascent = h - px / 4; break;
+            case 8: b.ascent += s->vertical_shift.resolve(px); break;
+            default: break;
+        }
+    }
+
+    void clip_overflow() {
+        int limit = right_;
+        bool over = false;
+        for (const TextRun& run : line_) {
+            if (run.x >= left_ && run.x + run.w > limit) over = true;
+        }
+        if (!over) return;
+        static const std::string dots = "\xE2\x80\xA6";
+        std::vector<TextRun> kept;
+        bool cut = false;
+        for (TextRun& run : line_) {
+            if (run.x < left_ || (!cut && run.x + run.w <= limit)) {
+                kept.push_back(std::move(run));
+                continue;
+            }
+            if (cut || run.x >= limit) continue;
+            int room = limit - run.x - metrics_.measure(dots, run.font);
+            std::vector<size_t> ends;
+            for (size_t i = 1; i <= run.text.size(); i++) {
+                if (i == run.text.size() || ((unsigned char)run.text[i] & 0xC0) != 0x80) ends.push_back(i);
+            }
+            size_t lo = 0, hi = ends.size();
+            while (lo < hi) {
+                size_t mid = (lo + hi + 1) / 2;
+                if (metrics_.measure(run.text.substr(0, ends[mid - 1]), run.font) <= room) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            std::string text = lo > 0 ? run.text.substr(0, ends[lo - 1]) : std::string();
+            while (!text.empty() && text.back() == ' ') text.pop_back();
+            run.text = text + dots;
+            run.w = metrics_.measure(run.text, run.font);
+            kept.push_back(std::move(run));
+            cut = true;
+        }
+        line_ = std::move(kept);
+    }
+
     void flush_line(bool force_markers = false) {
         if (!pending_markers_.empty() && (force_markers || !line_.empty() || !boxes_.empty())) {
             for (TextRun& marker : pending_markers_) line_.push_back(std::move(marker));
             pending_markers_.clear();
         }
+        if (ellipsis_) clip_overflow();
         int floats_w = place_right_floats();
         int line_right = left_;
         for (const TextRun& run : line_) {
@@ -2670,9 +2793,13 @@ private:
         int max_ascent = 0, max_descent = 0;
         for (const TextRun& run : line_) {
             int ascent = metrics_.ascent(run.font);
-            max_ascent = std::max(max_ascent, ascent);
-            max_descent = std::max(max_descent, metrics_.line_height(run.font) - ascent);
+            int lh = metrics_.line_height(run.font);
+            int top = run.line_h >= 0 ? ascent + (run.line_h - lh) / 2 : ascent;
+            int bottom = (run.line_h >= 0 ? run.line_h : lh) - top;
+            max_ascent = std::max(max_ascent, top + run.shift);
+            max_descent = std::max(max_descent, bottom - run.shift);
         }
+        for (LineBox& b : boxes_) align_box(b);
         for (const LineBox& b : boxes_) {
             max_ascent = std::max(max_ascent, b.ascent);
             max_descent = std::max(max_descent, b.box.h - b.ascent);
@@ -2683,7 +2810,7 @@ private:
 
         for (TextRun& run : line_) {
             if (run.x >= left_) run.x += shift;
-            run.y = baseline - metrics_.ascent(run.font);
+            run.y = baseline - run.shift - metrics_.ascent(run.font);
             run.h = metrics_.line_height(run.font);
             if (run.hidden) continue;
             if (run.has_background) {

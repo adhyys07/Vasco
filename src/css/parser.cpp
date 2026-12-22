@@ -592,6 +592,19 @@ void parse_keyframes(const std::string& prelude, const std::string& s, size_t be
     if (!rule.frames.empty()) out.keyframes.push_back(std::move(rule));
 }
 
+void parse_font_face(const std::string& s, size_t begin, size_t end, Stylesheet& out) {
+    FontFaceRule face;
+    for (const Declaration& d : parse_declarations(s.substr(begin, end - begin))) {
+        std::string prop = to_lower(d.property);
+        if (prop == "font-family") face.family = d.value;
+        if (prop == "src") face.src = d.value;
+        if (prop == "font-weight") face.weight = d.value;
+        if (prop == "font-style") face.style = d.value;
+        if (prop == "unicode-range") face.unicode_range = d.value;
+    }
+    if (!face.family.empty() && !face.src.empty()) out.font_faces.push_back(std::move(face));
+}
+
 std::string resolve_nested(const std::string& parent, const std::string& nested) {
     std::vector<std::string> parents = split_commas(parent);
     std::string out;
@@ -710,6 +723,8 @@ void parse_rules(const std::string& s, size_t begin, size_t end,
                 } else if (name == "@keyframes" || name == "@-webkit-keyframes" ||
                            name == "@-moz-keyframes" || name == "@-o-keyframes") {
                     parse_keyframes(prelude.substr(name_end), s, inner_begin, inner_end, out);
+                } else if (name == "@font-face") {
+                    parse_font_face(s, inner_begin, inner_end, out);
                 }
             }
         } else {

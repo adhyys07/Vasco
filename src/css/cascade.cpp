@@ -1,4 +1,5 @@
 #include "css/cascade.h"
+#include "css/fonts.h"
 
 #include <algorithm>
 #include <cctype>
@@ -45,6 +46,8 @@ i, em, cite, var, dfn, address { font-style: italic; }
 u, ins { text-decoration: underline; }
 a:link { color: #0000ee; text-decoration: underline; cursor: pointer; }
 small, sub, sup { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
 big { font-size: larger; }
 hr { border-top: 1px solid #a0a0a0; margin-top: 0.5em; margin-bottom: 0.5em; }
 center { text-align: -webkit-center; }
@@ -974,10 +977,12 @@ void expand(const std::string& raw_prop, const std::string& value,
         out["background-size"] = size;
     } else if (prop == "font") {
         if (global) {
-            out["font-style"] = out["font-weight"] = out["font-size"] = out["font-family"] = lower;
+            out["font-style"] = out["font-weight"] = out["font-size"] = out["font-family"] = out["line-height"] = lower;
             return;
         }
         std::string style = "normal", weight = "normal", size, family;
+        std::string line_height = "normal";
+        bool want_line_height = false;
         size_t i = 0;
         for (; i < tokens.size(); i++) {
             std::string t = to_lower(tokens[i]);
@@ -990,13 +995,27 @@ void expand(const std::string& raw_prop, const std::string& value,
                        ends_with(t, "expanded")) {
                 continue;
             } else {
-                size = t.substr(0, t.find('/'));
+                size_t slash = t.find('/');
+                size = t.substr(0, slash);
+                if (slash != std::string::npos) {
+                    line_height = t.substr(slash + 1);
+                    want_line_height = line_height.empty();
+                }
                 break;
             }
         }
         if (size.empty()) return;
         for (i = i + 1; i < tokens.size(); i++) {
-            if (tokens[i][0] == '/') continue;
+            if (want_line_height) {
+                line_height = tokens[i];
+                want_line_height = false;
+                continue;
+            }
+            if (family.empty() && tokens[i][0] == '/') {
+                line_height = tokens[i].substr(1);
+                want_line_height = line_height.empty();
+                continue;
+            }
             if (!family.empty()) family += ' ';
             family += tokens[i];
         }
@@ -1004,6 +1023,7 @@ void expand(const std::string& raw_prop, const std::string& value,
         out["font-weight"] = weight;
         out["font-size"] = size;
         out["font-family"] = family;
+        out["line-height"] = line_height.empty() ? "normal" : line_height;
     } else if (prop == "text-decoration") {
         out["text-decoration-line"] = value;
     } else if (prop == "list-style") {
@@ -1197,7 +1217,8 @@ bool is_inherited(const std::string& p) {
     return p == "color" || p == "font-size" || p == "font-weight" || p == "font-style" ||
            p == "font-family" || p == "text-align" || p == "white-space" ||
            p == "list-style-type" || p == "text-transform" || p == "visibility" ||
-           p == "text-decoration-line" || p == "cursor";
+           p == "text-decoration-line" || p == "cursor" || p == "line-height" || p == "letter-spacing" ||
+           p == "word-break" || p == "overflow-wrap" || p == "word-wrap";
 }
 
 void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& s) {
@@ -1233,10 +1254,31 @@ void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& 
         d.font_px = s.font_px;
     } else if (p == "font-weight") {
         d.bold = s.bold;
+        d.font_weight = s.font_weight;
     } else if (p == "font-style") {
         d.italic = s.italic;
     } else if (p == "font-family") {
         d.mono = s.mono;
+        d.font_family = s.font_family;
+    } else if (p == "line-height") {
+        d.line_height_mode = s.line_height_mode;
+        d.line_height_value = s.line_height_value;
+    } else if (p == "letter-spacing") {
+        d.letter_spacing = s.letter_spacing;
+    } else if (p == "word-break") {
+        d.break_all = s.break_all;
+    } else if (p == "overflow-wrap" || p == "word-wrap") {
+        d.wrap_anywhere = s.wrap_anywhere;
+    } else if (p == "text-overflow") {
+        d.text_ellipsis = s.text_ellipsis;
+    } else if (p == "vertical-align") {
+        d.vertical_align = s.vertical_align;
+        d.vertical_shift = s.vertical_shift;
+    } else if (p == "translate" || p == "rotate" || p == "scale") {
+        d.individual = s.individual;
+    } else if (p == "transform-origin") {
+        d.origin_x = s.origin_x;
+        d.origin_y = s.origin_y;
     } else if (p == "text-decoration-line") {
         d.underline = s.underline;
     } else if (p == "text-align") {
@@ -1244,6 +1286,7 @@ void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& 
         d.center_blocks = s.center_blocks;
     } else if (p == "white-space") {
         d.pre = s.pre;
+        d.nowrap = s.nowrap;
     } else if (p == "list-style-type") {
         d.list_style = s.list_style;
     } else if (p == "text-transform") {
@@ -2108,6 +2151,78 @@ void parse_transform(const std::string& v, const LengthContext& ctx, Transform& 
                out.translate_x.percent == 0 && out.translate_y.px == 0 && out.translate_y.percent == 0;
 }
 
+void parse_individual(const std::string& prop, const std::string& v, const LengthContext& ctx, Transform& out) {
+    std::vector<std::string> parts = split_top_level(v, ' ');
+    bool none = v == "none" || parts.empty();
+    if (prop == "translate") {
+        out.translate_x = Length{};
+        out.translate_y = Length{};
+        Length l;
+        if (!none && parse_length(parts[0], ctx, l, false)) out.translate_x = l;
+        if (!none && parts.size() > 1 && parse_length(parts[1], ctx, l, false)) out.translate_y = l;
+    } else if (prop == "rotate") {
+        out.rotate_deg = 0;
+        float a = 0;
+        if (!none && parse_angle(parts.back(), a)) {
+            bool flat = parts.size() == 1 || (parts.size() == 2 && parts[0] == "z");
+            if (parts.size() == 4) {
+                double x = std::strtod(parts[0].c_str(), nullptr);
+                double y = std::strtod(parts[1].c_str(), nullptr);
+                double z = std::strtod(parts[2].c_str(), nullptr);
+                flat = x == 0 && y == 0 && z != 0;
+                if (z < 0) a = -a;
+            }
+            if (flat) out.rotate_deg = a;
+        }
+    } else {
+        out.scale_x = out.scale_y = 1;
+        float a = 1, b = 1;
+        if (!none && parse_factor(parts[0], a)) {
+            b = a;
+            if (parts.size() > 1) parse_factor(parts[1], b);
+            out.scale_x = a;
+            out.scale_y = b;
+        }
+    }
+    out.none = out.scale_x == 1 && out.scale_y == 1 && out.rotate_deg == 0 && out.translate_x.px == 0 &&
+               out.translate_x.percent == 0 && out.translate_y.px == 0 && out.translate_y.percent == 0;
+}
+
+void parse_origin(const std::string& v, const LengthContext& ctx, Length& x, Length& y) {
+    x = Length{false, 0, 50};
+    y = Length{false, 0, 50};
+    std::vector<std::string> parts = split_top_level(v, ' ');
+    bool x_set = false;
+    for (size_t i = 0; i < parts.size() && i < 2; i++) {
+        const std::string& t = parts[i];
+        int axis = -2;
+        float pct = 50;
+        if (t == "left" || t == "right") axis = 0;
+        if (t == "top" || t == "bottom") axis = 1;
+        if (t == "center") axis = -1;
+        if (t == "right" || t == "bottom") pct = 100;
+        if (t == "left" || t == "top") pct = 0;
+        if (axis != -2) {
+            Length l{false, 0, pct};
+            if (axis == 1 || (axis == -1 && x_set)) {
+                y = l;
+            } else {
+                x = l;
+                x_set = true;
+            }
+            continue;
+        }
+        Length l;
+        if (!parse_length(t, ctx, l, false)) continue;
+        if (i == 0) {
+            x = l;
+            x_set = true;
+        } else {
+            y = l;
+        }
+    }
+}
+
 bool cursor_keyword(const std::string& v, Cursor& out) {
     static const std::pair<const char*, Cursor> names[] = {
         {"auto", Cursor::Auto}, {"default", Cursor::Default}, {"none", Cursor::None},
@@ -2565,6 +2680,14 @@ private:
         s.bold = p.bold;
         s.italic = p.italic;
         s.mono = p.mono;
+        s.font_family = p.font_family;
+        s.font_weight = p.font_weight;
+        s.line_height_mode = p.line_height_mode;
+        s.line_height_value = p.line_height_value;
+        s.letter_spacing = p.letter_spacing;
+        s.nowrap = p.nowrap;
+        s.wrap_anywhere = p.wrap_anywhere;
+        s.break_all = p.break_all;
         s.underline = p.underline;
         s.pre = p.pre;
         s.text_align = p.text_align;
@@ -2768,19 +2891,27 @@ private:
             int px = 0;
             if (parse_font_size(v, parent.font_px, ctx, px)) s.font_px = px;
         } else if (prop == "font-weight") {
-            if (v == "bold" || v == "bolder") {
-                s.bold = true;
-            } else if (v == "normal" || v == "lighter") {
-                s.bold = false;
+            int pw = parent.font_weight;
+            if (v == "bold") {
+                s.font_weight = 700;
+            } else if (v == "normal") {
+                s.font_weight = 400;
+            } else if (v == "bolder") {
+                s.font_weight = pw < 350 ? 400 : pw < 550 ? 700 : 900;
+            } else if (v == "lighter") {
+                s.font_weight = pw < 550 ? 100 : pw < 750 ? 400 : 700;
             } else if (!v.empty() && std::isdigit((unsigned char)v[0])) {
-                s.bold = std::atoi(v.c_str()) >= 600;
+                s.font_weight = std::clamp(std::atoi(v.c_str()), 1, 1000);
             }
+            s.bold = s.font_weight >= 600;
         } else if (prop == "font-style") {
             if (v == "normal") s.italic = false;
             if (starts_with(v, "italic") || starts_with(v, "oblique")) s.italic = true;
         } else if (prop == "font-family") {
             s.mono = v.find("mono") != std::string::npos || v.find("courier") != std::string::npos ||
                      v.find("consolas") != std::string::npos || v.find("menlo") != std::string::npos;
+            s.font_family = webfonts::resolve_family(v);
+
         } else if (prop == "text-decoration-line") {
             if (v.find("underline") != std::string::npos) {
                 s.underline = true;
@@ -2804,6 +2935,10 @@ private:
             }
         } else if (prop == "white-space") {
             s.pre = v == "pre" || v == "pre-wrap" || v == "break-spaces";
+            s.nowrap = v == "nowrap" || v == "pre";
+        } else if (prop == "text-wrap-mode" || prop == "text-wrap") {
+            if (v == "nowrap") s.nowrap = true;
+            if (v == "wrap" || v == "balance" || v == "pretty" || v == "stable") s.nowrap = false;
         } else if (prop == "list-style-type") {
             if (v == "none") {
                 s.list_style = ListStyle::None;
@@ -2818,6 +2953,55 @@ private:
             if (v == "lowercase") s.text_transform = TextTransform::Lower;
             if (v == "capitalize") s.text_transform = TextTransform::Capitalize;
             if (v == "none") s.text_transform = TextTransform::None;
+        } else if (prop == "line-height") {
+            char* end = nullptr;
+            double n = std::strtod(v.c_str(), &end);
+            if (v == "normal") {
+                s.line_height_mode = 0;
+            } else if (end != v.c_str() && trim(end).empty()) {
+                if (n >= 0) {
+                    s.line_height_mode = 2;
+                    s.line_height_value = (float)n;
+                }
+            } else {
+                Length l;
+                if (parse_length(v, ctx, l, false)) {
+                    float px = l.px + l.percent * (float)s.font_px / 100.0f;
+                    if (px >= 0) {
+                        s.line_height_mode = 1;
+                        s.line_height_value = px;
+                    }
+                }
+            }
+        } else if (prop == "letter-spacing") {
+            Length l;
+            if (v == "normal") {
+                s.letter_spacing = 0;
+            } else if (parse_length(v, ctx, l, false)) {
+                s.letter_spacing = std::clamp(l.px + l.percent * (float)s.font_px / 100.0f, -50.0f, 100.0f);
+            }
+        } else if (prop == "overflow-wrap" || prop == "word-wrap") {
+            s.wrap_anywhere = v == "anywhere" || v == "break-word";
+        } else if (prop == "word-break") {
+            s.break_all = v == "break-all" || v == "break-word";
+        } else if (prop == "text-overflow") {
+            s.text_ellipsis = v.find("ellipsis") != std::string::npos;
+        } else if (prop == "vertical-align") {
+            static const char* const names[] = {"baseline", "sub", "super", "middle",
+                                                "top", "text-top", "bottom", "text-bottom"};
+            s.vertical_align = 0;
+            bool named = false;
+            for (int i = 0; i < 8; i++) {
+                if (v == names[i]) {
+                    s.vertical_align = i;
+                    named = true;
+                }
+            }
+            Length l;
+            if (!named && parse_length(v, ctx, l, false)) {
+                s.vertical_align = 8;
+                s.vertical_shift = l;
+            }
         } else if (side >= 0 && starts_with(prop, "margin-")) {
             Length l;
             if (parse_length(v, ctx, l, true)) s.margin[side] = l;
@@ -2964,6 +3148,10 @@ private:
             }
         } else if (prop == "transform") {
             parse_transform(v, ctx, s.transform);
+        } else if (prop == "translate" || prop == "rotate" || prop == "scale") {
+            parse_individual(prop, v, ctx, s.individual);
+        } else if (prop == "transform-origin") {
+            parse_origin(v, ctx, s.origin_x, s.origin_y);
         } else if (prop == "cursor") {
             parse_cursor(trim(raw), s);
         } else if (prop == "border-radius" || prop == "-webkit-border-radius" || prop == "-moz-border-radius") {

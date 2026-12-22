@@ -14,10 +14,15 @@ struct FontKey {
     bool bold = false;
     bool italic = false;
     bool mono = false;
+    int family = 0;
+    int weight = 400;
+    float spacing = 0;
 
     bool operator<(const FontKey& o) const {
-        return std::tie(px, bold, italic, mono) < std::tie(o.px, o.bold, o.italic, o.mono);
+        return std::tie(px, bold, italic, mono, family, weight, spacing) <
+               std::tie(o.px, o.bold, o.italic, o.mono, o.family, o.weight, o.spacing);
     }
+    bool operator==(const FontKey& o) const { return !(*this < o) && !(o < *this); }
 };
 
 struct TextRun {
@@ -38,6 +43,8 @@ struct TextRun {
     int layer = 0;
     int clip_x = 0, clip_y = 0, clip_w = -1, clip_h = 0;
     bool fixed = false;
+    int line_h = -1;
+    int shift = 0;
 };
 
 struct RectCmd {

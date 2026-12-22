@@ -9,6 +9,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -19,6 +20,7 @@
 #include "css/animation.h"
 #include "css/cascade.h"
 #include "css/css.h"
+#include "css/fonts.h"
 #include "dom/dom.h"
 #include "dom/forms.h"
 #include "dom/html.h"
@@ -26,6 +28,7 @@
 #include "net/adblock.h"
 #include "net/http.h"
 #include "net/profile.h"
+#include "net/storage.h"
 #include "net/url.h"
 #include "ui/chrome.h"
 #include "ui/findbar.h"
@@ -366,6 +369,7 @@ void absolutize_sheet(Stylesheet& sheet, const Url& base) {
     for (KeyframesRule& keyframes : sheet.keyframes) {
         for (Keyframe& frame : keyframes.frames) fix(frame.declarations);
     }
+    for (FontFaceRule& face : sheet.font_faces) face.src = absolutize_urls(face.src, base);
 }
 
 std::string pick_srcset(const std::string& srcset, int viewport_width) {
@@ -637,7 +641,7 @@ std::string settings_page(const Settings& s, const std::string& notice) {
             "<h2>Privacy</h2>"
             "<div class=\"row\"><a href=\"about:settings?clear_history=1\">Clear browsing history</a> <span class=\"muted\">(" +
             plural(s.history.size(), "page", "pages") + ")</span></div>"
-            "<div class=\"row\"><a href=\"about:settings?clear_cookies=1\">Clear cookies</a> <span class=\"muted\">(signs you out of sites)</span></div>"
+            "<div class=\"row\"><a href=\"about:settings?clear_cookies=1\">Clear cookies and site data</a> <span class=\"muted\">(signs you out of sites)</span></div>"
             "<div class=\"row\"><a href=\"about:settings?clear_zoom=1\">Reset zoom on all sites</a> <span class=\"muted\">(" +
             plural(s.site_zoom.size(), "site", "sites") + ")</span></div>"
             "<h2>More</h2><div class=\"row\"><a href=\"about:bookmarks\">Bookmarks</a>" + kDot +
@@ -783,6 +787,12 @@ struct TabState {
     bool pending_push = false;
 };
 
+struct FontJobs {
+    std::mutex mutex;
+    std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> done;
+    int running = 0;
+};
+
 struct Browser {
     Renderer renderer;
     Chrome chrome;
@@ -842,6 +852,8 @@ struct Browser {
     bool dynamic_rules = false;
     DynamicSelectors dynamic_selectors;
     StyleResolver style_resolver;
+    std::shared_ptr<FontJobs> font_jobs = std::make_shared<FontJobs>();
+    std::unordered_set<std::string> fonts_requested;
 
     struct TextPos {
         int run = -1;
@@ -1027,6 +1039,84 @@ struct Browser {
         for (const Stylesheet& sheet : stylesheets) rules += sheet.rules.size();
         std::printf("css: %zu stylesheets, %zu rules\n", stylesheets.size(), rules);
         animator.set_keyframes(stylesheets);
+        webfonts::reset(stylesheets);
+    }
+
+    // Downloads the @font-face files the styled page uses, on worker threads.
+    void request_fonts() {
+        std::vector<FontUse> uses;
+        for (const auto& kv : styles) {
+            const ComputedStyle& s = kv.second;
+            if (s.font_family <= 0) continue;
+            FontUse use{s.font_family, s.font_weight, s.italic};
+            if (std::find(uses.begin(), uses.end(), use) == uses.end()) uses.push_back(use);
+        }
+        for (const std::string& href : webfonts::urls_for(uses)) {
+            if (!fonts_requested.insert(href).second) continue;
+            Url url;
+            std::string err;
+            if (!parse_url(href, url, err)) continue;
+            std::shared_ptr<FontJobs> jobs = font_jobs;
+            {
+                std::lock_guard<std::mutex> lock(jobs->mutex);
+                jobs->running++;
+            }
+            std::thread([jobs, url, href] {
+                HttpResponse response;
+                Url final_url;
+                std::string fetch_err;
+                bool ok = http_get(url, response, final_url, fetch_err) && response.status < 400 &&
+                          !response.body.empty();
+                {
+                    std::lock_guard<std::mutex> lock(jobs->mutex);
+                    jobs->done.emplace_back(href, ok ? std::make_shared<const std::string>(std::move(response.body))
+                                                     : nullptr);
+                    jobs->running--;
+                }
+                if (g_wake_event != (Uint32)-1) {
+                    SDL_Event e{};
+                    e.type = g_wake_event;
+                    SDL_PushEvent(&e);
+                }
+            }).detach();
+        }
+    }
+
+    // Hands finished font downloads to the renderer and lays the page out again with them.
+    void poll_fonts() {
+        std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> done;
+        {
+            std::lock_guard<std::mutex> lock(font_jobs->mutex);
+            done.swap(font_jobs->done);
+        }
+        bool changed = false;
+        bool retry = false;
+        for (auto& item : done) {
+            if (!item.second) {
+                std::printf("font: %s failed\n", item.first.c_str());
+                if (webfonts::fail(item.first)) retry = true;
+                continue;
+            }
+            std::printf("font: %s (%zu bytes)\n", item.first.c_str(), item.second->size());
+            if (webfonts::deliver(item.first, item.second)) changed = true;
+        }
+        if (retry) request_fonts();
+        if (changed && document) relayout();
+    }
+
+    void wait_for_fonts(int timeout_ms) {
+        Uint32 until = SDL_GetTicks() + (Uint32)timeout_ms;
+        while (SDL_GetTicks() < until) {
+            poll_fonts();
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> lock(font_jobs->mutex);
+                busy = font_jobs->running > 0 || !font_jobs->done.empty();
+            }
+            if (!busy) break;
+            SDL_Delay(20);
+        }
+        poll_fonts();
     }
 
     void find_meta_refresh() {
@@ -1335,11 +1425,27 @@ struct Browser {
 
     void run_timers() {
         poll_navigation();
+        poll_fonts();
         if (nav.job) needs_paint = true;
         js.run_timers();
         extensions.run_timers();
         after_js();
         tick_animations();
+        deliver_motion_events();
+    }
+
+    // Animation and transition events, and "finish" for element.animate(), go to the page's scripts.
+    void deliver_motion_events() {
+        std::vector<Animator::MotionEvent> events = animator.take_events();
+        if (events.empty()) return;
+        for (const Animator::MotionEvent& e : events) {
+            if (e.animation > 0) {
+                js.animation_event(e.animation, e.type);
+            } else if (e.node && e.node->tag.compare(0, 2, "::") != 0 && in_document(e.node)) {
+                js.fire_motion(e.node, e.type, e.name, e.elapsed);
+            }
+        }
+        after_js();
     }
 
     void tick_animations() {
@@ -1351,6 +1457,7 @@ struct Browser {
         auto merge = [](int a, int b) { return a < 0 ? b : (b < 0 ? a : std::min(a, b)); };
         int delay = merge(js.next_timer_delay(), extensions.next_timer_delay());
         delay = merge(delay, animator.next_frame_delay(animation_clock_ms()));
+        if (animator.has_events()) delay = 0;
         delay = merge(delay, images.next_frame_delay());
         if (nav.job) delay = merge(delay, 150);
         return delay;
@@ -1588,6 +1695,7 @@ struct Browser {
 
     void start_extensions() {
         js.set_extensions(&extensions);
+        js.set_animator(&animator);
         int w = 0, h = 0;
         viewport(w, h);
         extensions.start_backgrounds(w, h);
@@ -1655,6 +1763,7 @@ struct Browser {
                 styles = style_resolver.compute(document.get());
                 dynamic_selectors.build(stylesheets);
                 dynamic_rules = !dynamic_selectors.empty();
+                request_fonts();
             } else {
                 previous = styles;
                 style_resolver.restyle(roots, styles);
@@ -3272,7 +3381,8 @@ struct Browser {
         }
         if (query_param(path, "clear_cookies") == "1") {
             clear_cookies();
-            notice = "Cookies cleared.";
+            local_storage_clear();
+            notice = "Cookies and site data cleared.";
         }
         if (query_param(path, "clear_zoom") == "1") {
             settings.site_zoom.clear();
@@ -3565,6 +3675,7 @@ int main(int argc, char* argv[]) {
             browser.images.wait(8000);
             browser.images_arrived();
         }
+        browser.wait_for_fonts(8000);
         for (int i = 0; i < 50; i++) {
             int wait = browser.next_timer_delay();
             if (wait < 0 || wait > 100) break;
@@ -3693,6 +3804,7 @@ int main(int argc, char* argv[]) {
                         browser.images_arrived();
                     } else if (event.type == g_wake_event) {
                         browser.poll_navigation();
+                        browser.poll_fonts();
                     }                    break;
             }
             have_event = SDL_PollEvent(&event) == 1;

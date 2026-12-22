@@ -2,6 +2,9 @@
 
 #include <SDL.h>
 #include <SDL_ttf.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
 
 #include <algorithm>
 #include <cctype>
@@ -14,9 +17,32 @@
 #include <unordered_map>
 #include <vector>
 
+#include "css/fonts.h"
 #include "ui/images.h"
 
 namespace {
+
+// Variable web fonts open at their default instance; this moves the wght axis to the CSS weight.
+// SDL_ttf keeps the FreeType face as the first member of TTF_Font; the family-name pointer check
+// makes sure that is still true before the face is used.
+void set_font_weight(TTF_Font* font, int weight, int px) {
+    FT_Face face = *reinterpret_cast<FT_Face*>(font);
+    if (!face || TTF_FontFaceFamilyName(font) != face->family_name || !FT_HAS_MULTIPLE_MASTERS(face)) return;
+    FT_MM_Var* mm = nullptr;
+    if (FT_Get_MM_Var(face, &mm) != 0 || !mm) return;
+    std::vector<FT_Fixed> coords(mm->num_axis);
+    bool changed = false;
+    if (FT_Get_Var_Design_Coordinates(face, mm->num_axis, coords.data()) == 0) {
+        for (FT_UInt i = 0; i < mm->num_axis; i++) {
+            if (mm->axis[i].tag != FT_MAKE_TAG('w', 'g', 'h', 't')) continue;
+            coords[i] = std::clamp((FT_Fixed)weight * 65536, mm->axis[i].minimum, mm->axis[i].maximum);
+            changed = true;
+        }
+    }
+    if (changed) changed = FT_Set_Var_Design_Coordinates(face, mm->num_axis, coords.data()) == 0;
+    FT_Done_MM_Var(face->glyph->library, mm);
+    if (changed) TTF_SetFontSize(font, px);
+}
 
 struct FontFiles {
     std::string regular, bold, italic, mono;
@@ -457,6 +483,8 @@ struct Renderer::Impl {
     SDL_Renderer* renderer = nullptr;
     FontFiles files;
     std::map<FontKey, TTF_Font*> fonts;
+    int web_generation = -1;
+    std::vector<std::shared_ptr<const std::string>> web_bytes;
     std::vector<std::string> fallback_files;
     std::map<std::tuple<size_t, int, bool, bool>, TTF_Font*> fallback_fonts;
     std::unordered_map<uint64_t, int> coverage;
@@ -888,9 +916,53 @@ struct Renderer::Impl {
         SDL_RenderCopy(renderer, t, nullptr, &dest);
     }
 
-    TTF_Font* font_for(const FontKey& key) {
+    void sync_web_fonts() {
+        int generation = webfonts::generation();
+        if (generation == web_generation) return;
+        web_generation = generation;
+        for (auto it = fonts.begin(); it != fonts.end();) {
+            if (it->first.family > 0) {
+                if (it->second) TTF_CloseFont(it->second);
+                it = fonts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        web_bytes.clear();
+        coverage.clear();
+        clear_textures();
+    }
+
+    // A downloaded @font-face font; FreeType reads TTF, OTF, WOFF and WOFF2 from memory.
+    TTF_Font* open_web_font(const FontKey& key) {
+        const WebFontFace* face = webfonts::match(key.family, key.weight, key.italic);
+        if (!face || !face->bytes) return nullptr;
+        SDL_RWops* rw = SDL_RWFromConstMem(face->bytes->data(), (int)face->bytes->size());
+        if (!rw) return nullptr;
+        TTF_Font* font = TTF_OpenFontRW(rw, 1, key.px > 0 ? key.px : 16);
+        if (!font) return nullptr;
+        web_bytes.push_back(face->bytes);
+        set_font_weight(font, key.weight, key.px > 0 ? key.px : 16);
+        int style = TTF_STYLE_NORMAL;
+        if (key.weight >= 600 && face->weight_max < 600) style |= TTF_STYLE_BOLD;
+        if (key.italic && !face->italic) style |= TTF_STYLE_ITALIC;
+        if (style != TTF_STYLE_NORMAL) TTF_SetFontStyle(font, style);
+        return font;
+    }
+
+    TTF_Font* font_for(const FontKey& wanted) {
+        sync_web_fonts();
+        FontKey key = wanted;
+        key.spacing = 0;
         auto it = fonts.find(key);
         if (it != fonts.end()) return it->second;
+
+        if (key.family > 0) {
+            if (TTF_Font* web = open_web_font(key)) {
+                fonts[key] = web;
+                return web;
+            }
+        }
 
         const std::string* path = &files.regular;
         if (key.mono) {
@@ -934,7 +1006,8 @@ struct Renderer::Impl {
     }
 
     int font_index_for(uint32_t cp, const FontKey& key, TTF_Font* primary) {
-        uint64_t id = ((uint64_t)(key.mono ? 3 : key.bold ? 1 : key.italic ? 2 : 0) << 32) | cp;
+        uint64_t id = ((uint64_t)key.family << 40) |
+                      ((uint64_t)(key.mono ? 3 : key.bold ? 1 : key.italic ? 2 : 0) << 32) | cp;
         auto it = coverage.find(id);
         if (it != coverage.end()) return it->second;
         int chosen = -1;
@@ -1042,11 +1115,50 @@ struct Renderer::Impl {
         return out;
     }
 
+    // letter-spacing: each character is drawn on its own and placed with the extra gap.
+    SDL_Surface* render_spaced(const std::string& text, const FontKey& key, uint32_t color) {
+        std::vector<SDL_Surface*> pieces;
+        std::vector<int> xs;
+        double x = 0;
+        int width = 1, height = 1;
+        size_t i = 0;
+        while (i < text.size()) {
+            size_t start = i;
+            next_codepoint(text, i);
+            if (i <= start) i = start + 1;
+            std::string piece = text.substr(start, i - start);
+            SDL_Surface* glyph = piece == " " ? nullptr : render_text(piece, key, color);
+            int left = (int)std::lround(x);
+            if (glyph) {
+                pieces.push_back(glyph);
+                xs.push_back(left);
+                width = std::max(width, left + glyph->w);
+                height = std::max(height, glyph->h);
+            }
+            x += measure_text(piece, key) + key.spacing;
+        }
+        if (pieces.empty()) return nullptr;
+        width = std::max(width, (int)std::lround(x));
+        SDL_Color fg = to_sdl_color(color);
+        SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_ARGB8888);
+        if (out) {
+            SDL_FillRect(out, nullptr, SDL_MapRGBA(out->format, fg.r, fg.g, fg.b, 0));
+            for (size_t k = 0; k < pieces.size(); k++) {
+                SDL_SetSurfaceBlendMode(pieces[k], SDL_BLENDMODE_BLEND);
+                SDL_Rect dest{xs[k], 0, pieces[k]->w, pieces[k]->h};
+                SDL_BlitSurface(pieces[k], nullptr, out, &dest);
+            }
+        }
+        for (SDL_Surface* glyph : pieces) SDL_FreeSurface(glyph);
+        return out;
+    }
+
     SDL_Texture* texture_for(const std::string& text, const FontKey& key, uint32_t color, int& w,
                              int& h) {
-        char prefix[64];
-        std::snprintf(prefix, sizeof(prefix), "%d|%d%d%d|%06X|", key.px, key.bold ? 1 : 0,
-                      key.italic ? 1 : 0, key.mono ? 1 : 0, (unsigned)(color & 0xFFFFFF));
+        char prefix[96];
+        std::snprintf(prefix, sizeof(prefix), "%d|%d%d%d|%d|%d|%.2f|%06X|", key.px, key.bold ? 1 : 0,
+                      key.italic ? 1 : 0, key.mono ? 1 : 0, key.family, key.weight, key.spacing,
+                      (unsigned)(color & 0xFFFFFF));
         std::string cache_key = std::string(prefix) + text;
 
         auto it = textures.find(cache_key);
@@ -1058,7 +1170,7 @@ struct Renderer::Impl {
         TTF_Font* font = font_for(key);
         if (!font || text.empty()) return nullptr;
 
-        SDL_Surface* surface = render_text(text, key, color);
+        SDL_Surface* surface = key.spacing != 0 ? render_spaced(text, key, color) : render_text(text, key, color);
         if (!surface) return nullptr;
 
         SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer, surface);
@@ -1156,7 +1268,15 @@ void Renderer::shutdown() {
 int Renderer::measure(const std::string& utf8, const FontKey& font) {
     TTF_Font* f = impl_->font_for(font);
     if (!f || utf8.empty()) return 0;
-    return impl_->measure_text(utf8, font);
+    int w = impl_->measure_text(utf8, font);
+    if (font.spacing != 0) {
+        int count = 0;
+        for (unsigned char c : utf8) {
+            if ((c & 0xC0) != 0x80) count++;
+        }
+        w += (int)std::lround(font.spacing * count);
+    }
+    return std::max(0, w);
 }
 
 int Renderer::line_height(const FontKey& font) {

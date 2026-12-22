@@ -17,6 +17,7 @@ add_executable(minibrowser
   src/net/cache.cpp
   src/net/profile.cpp
   src/net/adblock.cpp
+  src/net/storage.cpp
 
   src/dom/dom.cpp
   src/dom/html.cpp
@@ -25,6 +26,7 @@ add_executable(minibrowser
   src/css/parser.cpp
   src/css/cascade.cpp
   src/css/animation.cpp
+  src/css/fonts.cpp
 
   src/layout/style.cpp
   src/layout/layout.cpp
@@ -76,6 +78,18 @@ else()
   find_path(SDL2_TTF_INCLUDE_DIR NAMES SDL_ttf.h PATH_SUFFIXES SDL2 REQUIRED)
   target_include_directories(minibrowser PRIVATE ${SDL2_TTF_INCLUDE_DIR})
   target_link_libraries(minibrowser PRIVATE ${SDL2_TTF_LIBRARY})
+endif()
+
+if(PkgConfig_FOUND)
+  pkg_check_modules(FTPC QUIET freetype2)
+endif()
+if(FTPC_FOUND)
+  target_include_directories(minibrowser PRIVATE ${FTPC_INCLUDE_DIRS})
+  target_link_directories(minibrowser PRIVATE ${FTPC_LIBRARY_DIRS})
+  target_link_libraries(minibrowser PRIVATE ${FTPC_LIBRARIES})
+else()
+  find_package(Freetype REQUIRED)
+  target_link_libraries(minibrowser PRIVATE Freetype::Freetype)
 endif()
 
 find_package(OpenSSL REQUIRED)

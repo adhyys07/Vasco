@@ -165,6 +165,8 @@ void Settings::load() {
             show_link_preview = value == "1";
         } else if (key == "redirect_google") {
             redirect_google = value == "1";
+        } else if (key == "block_ads") {
+            block_ads = value == "1";
         }
     }
     if (history.size() > kMaxHistory) {
@@ -184,7 +186,8 @@ void Settings::save() const {
             << "default_zoom=" << default_zoom << '\n'
             << "show_home_button=" << (show_home_button ? 1 : 0) << '\n'
             << "show_link_preview=" << (show_link_preview ? 1 : 0) << '\n'
-            << "redirect_google=" << (redirect_google ? 1 : 0) << '\n';
+            << "redirect_google=" << (redirect_google ? 1 : 0) << '\n'
+            << "block_ads=" << (block_ads ? 1 : 0) << '\n';
         for (const auto& zoom : site_zoom) {
             out << "zoom\t" << clean(zoom.first) << '\t' << zoom.second << '\n';
         }

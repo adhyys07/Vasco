@@ -36,6 +36,13 @@ enum class ChromeAction {
     Exit
 };
 
+struct Suggestion
+{
+    std::string title;
+    std::string url;
+};
+
+
 class Chrome {
 public:
     void set_url(const std::string& url);
@@ -72,7 +79,15 @@ public:
     }
     int clicked_tab() const { return clicked_tab_; }
     int tab_at(int x, int y) const { return tab_index_at(x, y); }
-    
+
+    void set_suggestions(std::vector<Suggestion> list);
+    bool take_edited() {
+        bool edited = edited_;
+        edited_ = false;
+        return edited;
+    }
+    bool in_suggestions(int x, int y) const;
+
     ChromeAction click(int x, int y, FontMetrics& metrics);
     bool hover(int x, int y);
     int cursor_at(int x, int y) const;
@@ -81,6 +96,8 @@ public:
 
     DisplayList build(int width, FontMetrics& metrics);
     DisplayList build_menu(FontMetrics& metrics);
+    DisplayList build_suggestions(FontMetrics& metrics);
+
 
 private:
     enum class Part { None, Back, Forward, Reload, Home, Field, Zoom, Star, Go, Menu, Tab, TabClose, NewTab };
@@ -106,6 +123,9 @@ private:
     size_t caret_at(int x, FontMetrics& metrics) const;
     void insert(const std::string& utf8);
     void clear_selection_text();
+    void place_suggestions();
+    int suggestion_at(int x, int y) const;
+
 
     std::string url_;
     std::string text_;
@@ -134,4 +154,11 @@ private:
     int active_tab_ = 0;
     int hovered_tab_ = -1;
     int clicked_tab_ = -1;
+    std::vector<Suggestion> suggestions_;
+    std::vector<Rect> suggest_rows_;
+    Rect suggest_box_;
+    std::string typed_;
+    int suggestion_ = -1;
+    int suggestion_hover_ = -1;
+    bool edited_ = false;
 };

@@ -100,6 +100,23 @@ struct BoxShadow
 };
 
 
+enum class FlexAlign { Auto, Normal, Start, End, Center, Stretch, Baseline, SpaceBetween, SpaceAround, SpaceEvenly };
+
+struct GridTrack {
+    Length min;
+    Length max;
+    float fr = 0;
+    bool min_auto = false;
+    bool max_auto = false;
+};
+
+struct GridTemplate {
+    std::vector<GridTrack> tracks;
+    std::vector<GridTrack> repeat;
+    size_t repeat_at = 0;
+    bool auto_repeat = false;
+    bool auto_fit = false;
+};
 
 struct MotionSpec {
     std::string animation_name, animation_duration, animation_timing, animation_delay,
@@ -115,6 +132,22 @@ struct ComputedStyle {
     bool flex_column = false;
     bool flex_row = false;
     bool flex_item = false;
+    bool grid_container = false;
+    bool flex_wrap = false;
+    bool flex_reverse = false;
+    FlexAlign justify_content = FlexAlign::Normal;
+    FlexAlign align_items = FlexAlign::Normal;
+    FlexAlign align_self = FlexAlign::Auto;
+    float flex_grow = 0;
+    float flex_shrink = 1;
+    Length flex_basis = auto_length();
+    int order = 0;
+    Length row_gap;
+    Length column_gap;
+    std::shared_ptr<const GridTemplate> grid_columns;
+    int grid_column_start = 0;
+    int grid_column_end = 0;
+    int grid_column_span = 1;
     bool atomic = false;
     bool floating = false;
     bool float_right = false;

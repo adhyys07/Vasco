@@ -656,7 +656,7 @@ private:
         } else if (s.display == DisplayKind::Block || s.display == DisplayKind::ListItem) {
             BlockFrame frame = begin_block(node, s);
             if (s.display == DisplayKind::ListItem) add_marker(s, in);
-            each_child(node, [&](const Node* c) { visit(c, in); });
+            visit_children(node, s, in);
             end_block(frame);
         } else {
             BoxMetrics m = box_metrics(s, right_ - left_);
@@ -888,7 +888,7 @@ private:
         child->scroll_offsets_ = scroll_offsets_;
         child->align_ = s.text_align;
         child->center_blocks_ = s.center_blocks;
-        each_child(node, [&](const Node* c) { child->visit(c, in); });
+        child->visit_children(node, s, in);
         child->flush_line();
         if (s.position != Position::Static) child->settle_anchors(0, child->content_height());
         child->emit_positioned();
@@ -898,6 +898,517 @@ private:
 
     int content_height() const { return y_ + pending_space_; }
 
+    struct FlexItem {
+        const Node* node = nullptr;
+        const ComputedStyle* style = nullptr;
+        BoxMetrics m;
+        bool boxed = false;
+        int extra = 0;
+        int base = 0;
+        int width = 0;
+        int max_w = -1;
+        int engine_width = -1;
+        std::unique_ptr<LayoutEngine> engine;
+        LineBox box;
+        int col = 0;
+        int span = 1;
+        int row = 0;
+    };
+
+    static const ComputedStyle& plain_style() {
+        static const ComputedStyle plain;
+        return plain;
+    }
+
+    const ComputedStyle& flex_props(const FlexItem& item) const { return item.style ? *item.style : plain_style(); }
+
+    const ComputedStyle& box_style(const FlexItem& item) const { return item.boxed ? *item.style : plain_style(); }
+
+    void visit_children(const Node* node, const ComputedStyle& s, const Inline& in) {
+        if ((s.flex_container || s.grid_container) && depth_ + 2 < kMaxNesting) {
+            layout_items(node, s, in);
+            return;
+        }
+        each_child(node, [&](const Node* c) { visit(c, in); });
+    }
+
+    std::vector<FlexItem> gather_items(const Node* node, std::vector<const Node*>& positioned) {
+        std::vector<FlexItem> items;
+        each_child(node, [&](const Node* c) {
+            if (c->type == NodeType::Text) {
+                bool blank = true;
+                for (char ch : c->text) blank = blank && is_space(ch);
+                if (!blank) {
+                    FlexItem item;
+                    item.node = c;
+                    items.push_back(std::move(item));
+                }
+                return;
+            }
+            if (c->type != NodeType::Element || c->tag == "br") return;
+            const ComputedStyle* cs = style_of(c);
+            if (!cs || cs->display == DisplayKind::None) return;
+            if (cs->position == Position::Absolute || cs->position == Position::Fixed) {
+                positioned.push_back(c);
+                return;
+            }
+            FlexItem item;
+            item.node = c;
+            item.style = cs;
+            item.boxed = !is_control(c->tag) && c->tag != "img" && c->tag != "svg";
+            items.push_back(std::move(item));
+        });
+        std::stable_sort(items.begin(), items.end(), [](const FlexItem& a, const FlexItem& b) {
+            return (a.style ? a.style->order : 0) < (b.style ? b.style->order : 0);
+        });
+        return items;
+    }
+
+    std::unique_ptr<LayoutEngine> item_engine(const FlexItem& item, const Inline& in, int width) {
+        if (item.boxed) {
+            Inline child_in = inline_for(item.node, *item.style, in);
+            child_in.has_bg = false;
+            return nested(item.node, *item.style, child_in, width);
+        }
+        auto child = std::make_unique<LayoutEngine>(styles_, metrics_, focused_, 0, std::max(width, 1), depth_ + 1,
+                                                    images_);
+        child->lists_ = lists_;
+        child->view_height_ = view_height_;
+        child->view_width_ = view_width_;
+        child->scroll_offsets_ = scroll_offsets_;
+        child->visit(item.node, in);
+        child->flush_line();
+        child->emit_positioned();
+        next_layer_ = std::max(next_layer_, child->next_layer_);
+        return child;
+    }
+
+    void measure_item(FlexItem& item, int cw) {
+        const ComputedStyle& st = box_style(item);
+        item.m = item.boxed ? box_metrics(st, cw) : BoxMetrics{};
+        item.extra = item.boxed ? item.m.margin[3] + item.m.margin[1] + item.m.horizontal_inner() : 0;
+        item.max_w = -1;
+        if (item.boxed && !st.max_width.is_auto()) {
+            item.max_w = std::max(0, st.max_width.resolve(cw) - (st.border_box ? item.m.horizontal_inner() : 0));
+        }
+    }
+
+    int explicit_width(const FlexItem& item, int cw) const {
+        const ComputedStyle& st = box_style(item);
+        if (!item.boxed || st.width.is_auto()) return -1;
+        return std::max(0, st.width.resolve(cw) - (st.border_box ? item.m.horizontal_inner() : 0));
+    }
+
+    int max_content(FlexItem& item, const Inline& in, int cw) {
+        int avail = std::max(1, cw - item.extra);
+        if (!item.engine || item.engine_width != avail) {
+            item.engine = item_engine(item, in, avail);
+            item.engine_width = avail;
+        }
+        return std::clamp(item.engine->max_right_, 0, avail);
+    }
+
+    int min_content(FlexItem& item, const Inline& in) {
+        const ComputedStyle& st = box_style(item);
+        if (st.overflow_hidden || st.overflow_scroll) return 0;
+        std::unique_ptr<LayoutEngine> probe = item_engine(item, in, 1);
+        return std::max(0, probe->max_right_);
+    }
+
+    void ensure_engine(FlexItem& item, const Inline& in, int width) {
+        width = std::max(width, 1);
+        bool reuse = item.engine && (item.engine_width == width ||
+                                     (!item.engine->needs_relayout_ && item.engine->max_right_ <= width &&
+                                      item.engine_width >= width));
+        if (!reuse) {
+            item.engine = item_engine(item, in, width);
+            item.engine_width = width;
+        }
+        item.width = width;
+    }
+
+    int outer_height(const FlexItem& item) const {
+        const ComputedStyle& st = box_style(item);
+        int natural = item.engine->content_height();
+        int min_h = fixed_content_height(st, item.m);
+        int h = min_h >= 0 ? std::max(natural, min_h) : natural;
+        if (st.overflow_hidden || st.overflow_scroll) h = visible_height(st, item.m, min_h, natural);
+        return std::max(0, item.m.margin[0]) + h + item.m.vertical_inner() + std::max(0, item.m.margin[2]);
+    }
+
+    int stretch_target(const FlexItem& item, int outer) const {
+        return outer - std::max(0, item.m.margin[0]) - std::max(0, item.m.margin[2]) - item.m.vertical_inner();
+    }
+
+    void wrap_item(FlexItem& item, int stretch_h) {
+        item.box = wrap_child(item.node, box_style(item), item.m, *item.engine, item.width, stretch_h);
+    }
+
+    static FlexAlign item_align(const ComputedStyle& container, const ComputedStyle& st) {
+        return st.align_self != FlexAlign::Auto ? st.align_self : container.align_items;
+    }
+
+    bool stretches(const FlexItem& item, FlexAlign a) const {
+        return item.boxed && (a == FlexAlign::Normal || a == FlexAlign::Stretch) && box_style(item).height.is_auto();
+    }
+
+    static int align_offset(FlexAlign a, int room) {
+        if (room <= 0) return 0;
+        if (a == FlexAlign::Center) return room / 2;
+        if (a == FlexAlign::End) return room;
+        return 0;
+    }
+
+    static void justify(FlexAlign j, int free, int count, int& lead, int& between) {
+        lead = 0;
+        between = 0;
+        if (free <= 0 || count <= 0) return;
+        switch (j) {
+            case FlexAlign::End: lead = free; break;
+            case FlexAlign::Center: lead = free / 2; break;
+            case FlexAlign::SpaceBetween: between = count > 1 ? free / (count - 1) : 0; break;
+            case FlexAlign::SpaceAround:
+                between = free / count;
+                lead = between / 2;
+                break;
+            case FlexAlign::SpaceEvenly:
+                between = free / (count + 1);
+                lead = between;
+                break;
+            default: break;
+        }
+    }
+
+    void layout_items(const Node* node, const ComputedStyle& s, const Inline& in) {
+        flush_line();
+        int cw = std::max(1, right_ - left_);
+        std::vector<const Node*> positioned;
+        std::vector<FlexItem> items = gather_items(node, positioned);
+        BoxMetrics own = box_metrics(s, cw);
+        int fixed_h = fixed_content_height(s, own);
+        int gap_x = std::max(0, s.column_gap.resolve(cw));
+        int gap_y = std::max(0, s.row_gap.resolve(cw));
+        int height = 0, used = 0;
+        if (s.grid_container) {
+            grid_layout(items, s, in, cw, gap_x, gap_y, height, used);
+        } else if (s.flex_column) {
+            column_layout(items, s, in, cw, fixed_h, gap_y, height, used);
+        } else {
+            row_layout(items, s, in, cw, fixed_h, gap_x, gap_y, height, used);
+        }
+        int top = y_ + pending_space_;
+        pending_space_ = 0;
+        for (FlexItem& item : items) {
+            if (!item.engine) continue;
+            item.box.box.x += left_;
+            item.box.box.y += top;
+            if (first_baseline_ < 0) first_baseline_ = item.box.box.y + item.box.ascent;
+            emit_box(item.box);
+        }
+        y_ = top + height;
+        cursor_x_ = left_;
+        space_pending_ = false;
+        max_right_ = std::max(max_right_, left_ + used);
+        if (!items.empty()) needs_relayout_ = true;
+        for (const Node* p : positioned) visit(p, in);
+    }
+
+    void row_layout(std::vector<FlexItem>& items, const ComputedStyle& s, const Inline& in, int cw, int fixed_h,
+                    int gap_x, int gap_y, int& height, int& used) {
+        for (FlexItem& item : items) {
+            measure_item(item, cw);
+            const ComputedStyle& st = box_style(item);
+            int want = explicit_width(item, cw);
+            if (item.boxed && !st.flex_basis.is_auto()) {
+                item.base = std::max(0, st.flex_basis.resolve(cw) - (st.border_box ? item.m.horizontal_inner() : 0));
+            } else if (want >= 0) {
+                item.base = want;
+            } else {
+                item.base = max_content(item, in, cw);
+            }
+            if (item.max_w >= 0) item.base = std::min(item.base, item.max_w);
+        }
+        std::vector<std::pair<size_t, size_t>> lines;
+        size_t start = 0;
+        int run = 0;
+        for (size_t i = 0; i < items.size(); i++) {
+            int outer = items[i].base + items[i].extra;
+            if (s.flex_wrap && i > start && run + gap_x + outer > cw) {
+                lines.push_back({start, i});
+                start = i;
+                run = 0;
+            }
+            run += (i > start ? gap_x : 0) + outer;
+        }
+        if (start < items.size()) lines.push_back({start, items.size()});
+        height = 0;
+        used = 0;
+        for (size_t li = 0; li < lines.size(); li++) {
+            size_t from = lines[li].first, to = lines[li].second;
+            int count = (int)(to - from);
+            int total = gap_x * (count - 1);
+            float grow = 0, shrink = 0;
+            for (size_t i = from; i < to; i++) {
+                total += items[i].base + items[i].extra;
+                grow += flex_props(items[i]).flex_grow;
+                shrink += flex_props(items[i]).flex_shrink * items[i].base;
+            }
+            used = std::max(used, total);
+            int free = cw - total;
+            for (size_t i = from; i < to; i++) {
+                FlexItem& item = items[i];
+                const ComputedStyle& st = flex_props(item);
+                int w = item.base;
+                if (free > 0 && grow > 0) {
+                    w += (int)(free * st.flex_grow / grow);
+                } else if (free < 0 && shrink > 0 && st.flex_shrink > 0) {
+                    w -= (int)(-free * st.flex_shrink * item.base / shrink);
+                    w = std::max(w, std::min(item.base, min_content(item, in)));
+                }
+                if (item.max_w >= 0) w = std::min(w, item.max_w);
+                ensure_engine(item, in, w);
+            }
+            int line_h = 0;
+            for (size_t i = from; i < to; i++) line_h = std::max(line_h, outer_height(items[i]));
+            if (lines.size() == 1 && fixed_h >= 0) line_h = std::max(line_h, fixed_h);
+            int content_w = gap_x * (count - 1);
+            int autos = 0;
+            for (size_t i = from; i < to; i++) {
+                FlexItem& item = items[i];
+                FlexAlign a = item_align(s, flex_props(item));
+                wrap_item(item, stretches(item, a) ? stretch_target(item, line_h) : -1);
+                item.box.box.y = height + align_offset(a, line_h - item.box.box.h);
+                content_w += item.box.box.w;
+                if (item.boxed) autos += item.m.margin_auto[3] + item.m.margin_auto[1];
+            }
+            int free_after = cw - content_w;
+            int lead = 0, between = 0, share = 0;
+            if (autos > 0) {
+                share = std::max(0, free_after) / autos;
+            } else {
+                justify(s.justify_content, free_after, count, lead, between);
+            }
+            int x = lead;
+            for (size_t i = from; i < to; i++) {
+                FlexItem& item = items[i];
+                if (item.boxed && item.m.margin_auto[3]) x += share;
+                item.box.box.x = x;
+                x += item.box.box.w;
+                if (item.boxed && item.m.margin_auto[1]) x += share;
+                x += gap_x + between;
+                if (s.flex_reverse) item.box.box.x = cw - item.box.box.x - item.box.box.w;
+            }
+            height += line_h + (li + 1 < lines.size() ? gap_y : 0);
+        }
+    }
+
+    void column_layout(std::vector<FlexItem>& items, const ComputedStyle& s, const Inline& in, int cw, int fixed_h,
+                       int gap_y, int& height, int& used) {
+        int total = 0;
+        float grow = 0;
+        used = 0;
+        for (FlexItem& item : items) {
+            measure_item(item, cw);
+            FlexAlign a = item_align(s, flex_props(item));
+            int want = explicit_width(item, cw);
+            int avail = std::max(1, cw - item.extra);
+            int w = want >= 0 ? want
+                    : (item.boxed && (a == FlexAlign::Normal || a == FlexAlign::Stretch)) ? avail
+                                                                                         : max_content(item, in, cw);
+            if (item.max_w >= 0) w = std::min(w, item.max_w);
+            ensure_engine(item, in, w);
+            used = std::max(used, item.width + item.extra);
+            total += outer_height(item);
+            grow += flex_props(item).flex_grow;
+        }
+        total += gap_y * std::max(0, (int)items.size() - 1);
+        int free = fixed_h >= 0 ? fixed_h - total : 0;
+        int lead = 0, between = 0;
+        if (free > 0 && grow <= 0) justify(s.justify_content, free, (int)items.size(), lead, between);
+        int y = lead;
+        for (size_t k = 0; k < items.size(); k++) {
+            FlexItem& item = items[s.flex_reverse ? items.size() - 1 - k : k];
+            const ComputedStyle& st = flex_props(item);
+            int outer = outer_height(item);
+            int extra_h = free > 0 && grow > 0 ? (int)(free * st.flex_grow / grow) : 0;
+            wrap_item(item, extra_h > 0 ? stretch_target(item, outer + extra_h) : -1);
+            FlexAlign a = item_align(s, st);
+            int room = cw - item.box.box.w;
+            item.box.box.x = align_offset(a, room);
+            if (item.boxed && item.m.margin_auto[3] && item.m.margin_auto[1]) {
+                item.box.box.x = std::max(0, room / 2);
+            } else if (item.boxed && item.m.margin_auto[3]) {
+                item.box.box.x = std::max(0, room);
+            }
+            item.box.box.y = y;
+            y += item.box.box.h + gap_y + between;
+        }
+        height = items.empty() ? 0 : y - gap_y - between;
+    }
+
+    std::vector<GridTrack> grid_tracks(const ComputedStyle& s, int cw, int gap_x, int count_items) const {
+        std::vector<GridTrack> tracks;
+        if (s.grid_columns) tracks = s.grid_columns->tracks;
+        if (s.grid_columns && s.grid_columns->auto_repeat && !s.grid_columns->repeat.empty()) {
+            const std::vector<GridTrack>& rep = s.grid_columns->repeat;
+            int fixed = 0;
+            for (const GridTrack& t : tracks) fixed += (t.min_auto ? 0 : t.min.resolve(cw)) + gap_x;
+            int unit = 0;
+            for (const GridTrack& t : rep) {
+                int low = t.min_auto ? 0 : t.min.resolve(cw);
+                int high = (t.fr > 0 || t.max_auto) ? 0 : t.max.resolve(cw);
+                unit += std::max(low, high) + gap_x;
+            }
+            int count = unit > 0 ? std::max(1, (cw - fixed + gap_x) / unit) : 1;
+            if (s.grid_columns->auto_fit && count_items > 0) {
+                int per = (int)rep.size();
+                count = std::min(count, std::max(1, (count_items + per - 1) / per));
+            }
+            count = std::min(count, 100);
+            std::vector<GridTrack> expanded;
+            for (int i = 0; i < count; i++) expanded.insert(expanded.end(), rep.begin(), rep.end());
+            size_t at = std::min(s.grid_columns->repeat_at, tracks.size());
+            tracks.insert(tracks.begin() + at, expanded.begin(), expanded.end());
+        }
+        if (tracks.empty()) {
+            GridTrack t;
+            t.min_auto = t.max_auto = true;
+            tracks.push_back(t);
+        }
+        return tracks;
+    }
+
+    void grid_layout(std::vector<FlexItem>& items, const ComputedStyle& s, const Inline& in, int cw, int gap_x,
+                     int gap_y, int& height, int& used) {
+        std::vector<GridTrack> tracks = grid_tracks(s, cw, gap_x, (int)items.size());
+        int cols = (int)tracks.size();
+        std::vector<std::vector<bool>> taken;
+        auto free_at = [&](int row, int col, int span) {
+            if ((int)taken.size() <= row) return true;
+            for (int c = col; c < col + span; c++) {
+                if (taken[row][c]) return false;
+            }
+            return true;
+        };
+        auto take = [&](int row, int col, int span) {
+            while ((int)taken.size() <= row) taken.push_back(std::vector<bool>(cols, false));
+            for (int c = col; c < col + span; c++) taken[row][c] = true;
+        };
+        int row = 0, col = 0;
+        for (FlexItem& item : items) {
+            measure_item(item, cw);
+            const ComputedStyle& st = flex_props(item);
+            int span = std::clamp(st.grid_column_span, 1, cols);
+            int start = 0;
+            if (st.grid_column_start != 0) {
+                start = st.grid_column_start > 0 ? st.grid_column_start : cols + 2 + st.grid_column_start;
+                if (st.grid_column_end != 0) {
+                    int end = st.grid_column_end > 0 ? st.grid_column_end : cols + 2 + st.grid_column_end;
+                    span = std::clamp(end - start, 1, cols);
+                }
+            } else if (st.grid_column_end != 0) {
+                int end = st.grid_column_end > 0 ? st.grid_column_end : cols + 2 + st.grid_column_end;
+                start = std::max(1, end - span);
+            }
+            if (start > 0) {
+                int c = std::clamp(start - 1, 0, cols - span);
+                if (c < col) row++;
+                while (!free_at(row, c, span)) row++;
+                col = c;
+            } else {
+                for (;;) {
+                    if (col + span > cols) {
+                        row++;
+                        col = 0;
+                    }
+                    if (free_at(row, col, span)) break;
+                    col++;
+                }
+            }
+            take(row, col, span);
+            item.row = row;
+            item.col = col;
+            item.span = span;
+            col += span;
+        }
+
+        std::vector<int> size(cols, 0);
+        std::vector<bool> flexible(cols, false);
+        float fr_total = 0;
+        int fixed_total = gap_x * (cols - 1);
+        for (int c = 0; c < cols; c++) {
+            const GridTrack& t = tracks[c];
+            int low = t.min_auto ? 0 : std::max(0, t.min.resolve(cw));
+            if (t.fr > 0) {
+                flexible[c] = true;
+                fr_total += t.fr;
+                size[c] = low;
+                continue;
+            }
+            if (t.max_auto) {
+                for (FlexItem& item : items) {
+                    if (item.col != c || item.span != 1) continue;
+                    int want = explicit_width(item, cw);
+                    size[c] = std::max(size[c], (want >= 0 ? want : max_content(item, in, cw)) + item.extra);
+                }
+                size[c] = std::max(size[c], low);
+            } else {
+                size[c] = std::max(low, t.max.resolve(cw));
+            }
+            fixed_total += size[c];
+        }
+        int room = cw - fixed_total;
+        if (fr_total > 0) {
+            for (int c = 0; c < cols; c++) {
+                if (flexible[c]) size[c] = std::max(size[c], (int)(std::max(0, room) * tracks[c].fr / fr_total));
+            }
+        } else if (room > 0) {
+            int autos = 0;
+            for (int c = 0; c < cols; c++) autos += tracks[c].max_auto ? 1 : 0;
+            for (int c = 0; c < cols; c++) {
+                if (tracks[c].max_auto && autos > 0) size[c] += room / autos;
+            }
+        } else if (room < 0) {
+            int auto_sum = 0;
+            for (int c = 0; c < cols; c++) auto_sum += tracks[c].max_auto ? size[c] : 0;
+            if (auto_sum > 0) {
+                int keep = std::max(0, auto_sum + room);
+                for (int c = 0; c < cols; c++) {
+                    if (tracks[c].max_auto) size[c] = (int)((long long)size[c] * keep / auto_sum);
+                }
+            }
+        }
+
+        std::vector<int> offset(cols + 1, 0);
+        for (int c = 0; c < cols; c++) offset[c + 1] = offset[c] + size[c] + gap_x;
+        used = std::max(0, offset[cols] - gap_x);
+        int rows = 0;
+        for (FlexItem& item : items) {
+            int cell = offset[item.col + item.span] - offset[item.col] - gap_x;
+            int want = explicit_width(item, cw);
+            int w = want >= 0 ? want : std::max(1, cell - item.extra);
+            if (item.max_w >= 0) w = std::min(w, item.max_w);
+            ensure_engine(item, in, w);
+            rows = std::max(rows, item.row + 1);
+        }
+        std::vector<int> row_h(rows, 0);
+        for (FlexItem& item : items) row_h[item.row] = std::max(row_h[item.row], outer_height(item));
+        std::vector<int> row_top(rows + 1, 0);
+        for (int r = 0; r < rows; r++) row_top[r + 1] = row_top[r] + row_h[r] + gap_y;
+        for (FlexItem& item : items) {
+            FlexAlign a = item_align(s, flex_props(item));
+            int h = row_h[item.row];
+            wrap_item(item, stretches(item, a) ? stretch_target(item, h) : -1);
+            int cell = offset[item.col + item.span] - offset[item.col] - gap_x;
+            item.box.box.x = offset[item.col];
+            if (item.boxed && item.m.margin_auto[3] && item.m.margin_auto[1]) {
+                item.box.box.x += std::max(0, (cell - item.box.box.w) / 2);
+            }
+            item.box.box.y = row_top[item.row] + align_offset(a, h - item.box.box.h);
+        }
+        height = rows > 0 ? row_top[rows] - gap_y : 0;
+    }
+    
     void layout_atomic(const Node* node, const ComputedStyle& s, const Inline& in) {
         int cw = right_ - left_;
         BoxMetrics m = box_metrics(s, cw);
@@ -956,7 +1467,7 @@ private:
     }
 
     LineBox wrap_child(const Node* node, const ComputedStyle& s, const BoxMetrics& m, LayoutEngine& child,
-                       int width) {
+                       int width, int stretch_h = -1) {
         int natural = child.content_height();
         int min_h = fixed_content_height(s, m);
         int content_h = min_h >= 0 ? std::max(natural, min_h) : natural;
@@ -966,6 +1477,11 @@ private:
             content_h = visible_height(s, m, min_h, natural);
             extent = std::max(0, natural - content_h);
             if (s.overflow_scroll && extent > 0) offset = std::clamp(scroll_offset(node), 0, extent);
+        }
+        if (stretch_h > content_h) {
+            content_h = stretch_h;
+            extent = std::max(0, natural - content_h);
+            offset = std::min(offset, extent);
         }
         for (auto& entry : child.fixed_) fixed_.push_back(std::move(entry));
         child.fixed_.clear();

@@ -31,6 +31,7 @@ constexpr uint32_t kBookmarkOff = 0xB0B0B0;
 constexpr uint32_t kTabStripBg = 0xDEE1E6;
 constexpr uint32_t kTabHoverBg = 0xEBEDF0;
 constexpr uint32_t kTabTextColor = 0x45474A;
+constexpr uint32_t kSuggestUrl = 0x1A73E8;
 
 constexpr int kFieldPadding = 6;
 constexpr int kButtonSize = 28;
@@ -47,6 +48,7 @@ constexpr int kMinTabWidth = 48;
 constexpr int kMaxTabWidth = 220;
 constexpr int kNewTabWidth = 28;
 constexpr int kCloseSize = 18;
+constexpr int kSuggestRow = 30;
 
 const char* const kBackGlyph = "\xE2\x86\x90";
 const char* const kForwardGlyph = "\xE2\x86\x92";
@@ -195,6 +197,8 @@ void Chrome::blur() {
     all_selected_ = false;
     text_ = url_;
     caret_ = text_.size();
+    suggestions_.clear();
+    suggestion_ = -1;
     SDL_StopTextInput();
 }
 
@@ -361,6 +365,7 @@ int Chrome::menu_row_at(int x, int y) const {
 }
 
 int Chrome::cursor_at(int x, int y) const {
+    if (in_suggestions(x, y)) return suggestion_at(x, y) >= 0 ? 2 : 0;
     if (in_menu(x, y)) return menu_row_at(x, y) >= 0 ? 2 : 0;
     Part part = hit(x, y);
     if (part == Part::Field) return 1;
@@ -408,6 +413,17 @@ ChromeAction Chrome::menu_click(int x, int y) {
 
 ChromeAction Chrome::click(int x, int y, FontMetrics& metrics) {
     if (menu_open_) return menu_click(x, y);
+    if (in_suggestions(x, y)) {
+        int index = suggestion_at(x, y);
+        if (index < 0) return ChromeAction::None;
+        text_ = suggestions_[index].url;
+        focused_ = false;
+        all_selected_ = false;
+        suggestions_.clear();
+        suggestion_ = -1;
+        SDL_StopTextInput();
+        return ChromeAction::Navigate;
+    }
 
     Part part = hit(x, y);
     if (focused_ && part != Part::Field && part != Part::Go) blur();
@@ -430,6 +446,8 @@ ChromeAction Chrome::click(int x, int y, FontMetrics& metrics) {
         case Part::Go:
             focused_ = false;
             all_selected_ = false;
+            suggestions_.clear();
+            suggestion_ = -1;
             SDL_StopTextInput();
             return ChromeAction::Navigate;
         case Part::Field:
@@ -456,6 +474,11 @@ ChromeAction Chrome::click(int x, int y, FontMetrics& metrics) {
 
 bool Chrome::hover(int x, int y) {
     bool changed = false;
+    int suggestion = in_suggestions(x, y) ? suggestion_at(x, y) : -1;
+    if (suggestion != suggestion_hover_) {
+        suggestion_hover_ = suggestion;
+        changed = true;
+    }
     int row = in_menu(x, y) ? menu_row_at(x, y) : -1;
     if (row != menu_hover_) {
         menu_hover_ = row;
@@ -484,21 +507,49 @@ void Chrome::insert(const std::string& utf8) {
     if (all_selected_) clear_selection_text();
     text_.insert(caret_, utf8);
     caret_ += utf8.size();
+    edited_ = true;
+    suggestion_ = -1;
 }
 
 ChromeAction Chrome::key_down(int key, bool ctrl) {
     if (!focused_) return ChromeAction::None;
+    std::string before = text_;
 
     switch (key) {
         case SDLK_RETURN:
         case SDLK_KP_ENTER:
             focused_ = false;
             all_selected_ = false;
+            suggestions_.clear();
+            suggestion_ = -1;
             SDL_StopTextInput();
             return ChromeAction::Navigate;
         case SDLK_ESCAPE:
+            if (!suggestions_.empty()) {
+                if (suggestion_ >= 0) {
+                    text_ = typed_;
+                    caret_ = text_.size();
+                }
+                suggestions_.clear();
+                suggestion_ = -1;
+                return ChromeAction::None;
+            }
             blur();
             break;
+        case SDLK_DOWN:
+        case SDLK_UP: {
+            if (suggestions_.empty()) return ChromeAction::None;
+            if (suggestion_ < 0) typed_ = text_;
+            int count = (int)suggestions_.size();
+            int next = suggestion_ + (key == SDLK_DOWN ? 1 : -1);
+            if (next < -1) next = count - 1;
+            if (next >= count) next = -1;
+            suggestion_ = next;
+            text_ = next < 0 ? typed_ : suggestions_[next].url;
+            caret_ = text_.size();
+            all_selected_ = false;
+            return ChromeAction::None;
+        }
         case SDLK_LEFT:
             caret_ = all_selected_ ? 0 : prev_char(text_, caret_);
             all_selected_ = false;
@@ -560,6 +611,10 @@ ChromeAction Chrome::key_down(int key, bool ctrl) {
             break;
         default:
             break;
+    }
+    if (text_ != before) {
+        edited_ = true;
+        suggestion_ = -1;
     }
     return ChromeAction::None;
 }
@@ -670,6 +725,70 @@ DisplayList Chrome::build_menu(FontMetrics& metrics) {
             push_text(dl, row.shortcut, box.x + box.w - 16 - w, text_top(box, small, metrics), small,
                       kShortcutColor, metrics);
         }
+    }
+    return dl;
+}
+
+
+void Chrome::set_suggestions(std::vector<Suggestion> list) {
+    suggestions_ = std::move(list);
+    suggestion_ = -1;
+    suggestion_hover_ = -1;
+    place_suggestions();
+}
+
+void Chrome::place_suggestions() {
+    suggest_rows_.clear();
+    if (suggestions_.empty()) {
+        suggest_box_ = Rect{};
+        return;
+    }
+    int count = (int)suggestions_.size();
+    suggest_box_ = Rect{field_.x, field_.y + field_.h + 2, field_.w, count * kSuggestRow + 8};
+    for (int i = 0; i < count; i++) {
+        suggest_rows_.push_back(
+            Rect{suggest_box_.x + 1, suggest_box_.y + 4 + i * kSuggestRow, suggest_box_.w - 2, kSuggestRow});
+    }
+}
+
+bool Chrome::in_suggestions(int x, int y) const {
+    return focused_ && !suggestions_.empty() && contains(suggest_box_, x, y);
+}
+
+int Chrome::suggestion_at(int x, int y) const {
+    for (size_t i = 0; i < suggest_rows_.size(); i++) {
+        if (contains(suggest_rows_[i], x, y)) return (int)i;
+    }
+    return -1;
+}
+
+DisplayList Chrome::build_suggestions(FontMetrics& metrics) {
+    DisplayList dl;
+    if (!focused_ || suggestions_.empty()) return dl;
+    place_suggestions();
+    FontKey font = ui_font();
+    font.px = 14;
+    FontKey small = font;
+    small.px = 12;
+    push_rect(dl, Rect{suggest_box_.x + 2, suggest_box_.y + 3, suggest_box_.w, suggest_box_.h}, kMenuShadow);
+    push_rect(dl, suggest_box_, kMenuBg);
+    push_border(dl, suggest_box_, kFieldBorder);
+    for (size_t i = 0; i < suggestions_.size(); i++) {
+        const Rect& row = suggest_rows_[i];
+        const Suggestion& s = suggestions_[i];
+        if ((int)i == suggestion_ || (int)i == suggestion_hover_) push_rect(dl, row, kMenuHoverBg);
+        int x = row.x + 12;
+        int room = row.w - 24;
+        if (s.title.empty() || s.title == s.url) {
+            push_text(dl, fit_text(s.url, room, font, metrics), x, text_top(row, font, metrics), font, kSuggestUrl,
+                      metrics);
+            continue;
+        }
+        std::string title = fit_text(s.title, room * 3 / 5, font, metrics);
+        push_text(dl, title, x, text_top(row, font, metrics), font, kTextColor, metrics);
+        int used = metrics.measure(title, font) + 16;
+        std::string url = fit_text(s.url, room - used, small, metrics);
+        push_text(dl, url, x + used, text_top(row, small, metrics), small, kSuggestUrl, metrics);
     }
     return dl;
 }

@@ -16,6 +16,7 @@ add_executable(minibrowser
   src/net/decode.cpp
   src/net/cache.cpp
   src/net/profile.cpp
+  src/net/adblock.cpp
 
   src/dom/dom.cpp
   src/dom/html.cpp

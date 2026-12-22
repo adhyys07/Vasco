@@ -1073,10 +1073,123 @@ void expand(const std::string& raw_prop, const std::string& value,
         for (const std::string& token : tokens) {
             std::string t = to_lower(token);
             if (starts_with(t, "row") || starts_with(t, "column")) out["flex-direction"] = t;
+            if (t == "wrap" || t == "nowrap" || t == "wrap-reverse") out["flex-wrap"] = t;
         }
+    } else if (prop == "flex") {
+        if (global) {
+            out["flex-grow"] = out["flex-shrink"] = out["flex-basis"] = lower;
+        } else if (lower == "none") {
+            out["flex-grow"] = "0";
+            out["flex-shrink"] = "0";
+            out["flex-basis"] = "auto";
+        } else if (lower == "auto") {
+            out["flex-grow"] = "1";
+            out["flex-shrink"] = "1";
+            out["flex-basis"] = "auto";
+        } else {
+            std::vector<std::string> numbers;
+            std::string basis;
+            for (const std::string& token : tokens) {
+                std::string t = to_lower(trim(token));
+                bool number = !t.empty() && t.find_first_not_of("0123456789.") == std::string::npos;
+                if (number && numbers.size() < 2) {
+                    numbers.push_back(t);
+                } else {
+                    basis = t;
+                }
+            }
+            out["flex-grow"] = numbers.empty() ? "1" : numbers[0];
+            out["flex-shrink"] = numbers.size() > 1 ? numbers[1] : "1";
+            out["flex-basis"] = !basis.empty() ? basis : numbers.empty() ? "auto" : "0%";
+        }
+    } else if (prop == "gap" || prop == "grid-gap") {
+        if (tokens.empty()) return;
+        out["row-gap"] = tokens[0];
+        out["column-gap"] = tokens.size() > 1 ? tokens[1] : tokens[0];
+    } else if (prop == "grid-row-gap" || prop == "grid-column-gap") {
+        out[prop.substr(5)] = value;
+    } else if (prop == "place-items" || prop == "place-self") {
+        if (!tokens.empty()) out[prop == "place-items" ? "align-items" : "align-self"] = tokens[0];
+    } else if (prop == "place-content") {
+        if (!tokens.empty()) out["justify-content"] = tokens.size() > 1 ? tokens[1] : tokens[0];
+    } else if (prop == "grid-column") {
+        std::vector<std::string> sides = global ? std::vector<std::string>{lower} : split_top_level(value, '/');
+        if (sides.empty()) return;
+        out["grid-column-start"] = trim(sides[0]);
+        out["grid-column-end"] = sides.size() > 1 ? trim(sides[1]) : "auto";
     } else {
         out[prop] = value;
     }
+}
+
+FlexAlign parse_flex_align(const std::string& v) {
+    if (v == "auto") return FlexAlign::Auto;
+    if (v == "flex-start" || v == "start" || v == "left" || v == "self-start") return FlexAlign::Start;
+    if (v == "flex-end" || v == "end" || v == "right" || v == "self-end") return FlexAlign::End;
+    if (v.find("center") != std::string::npos) return FlexAlign::Center;
+    if (v == "stretch") return FlexAlign::Stretch;
+    if (v.find("baseline") != std::string::npos) return FlexAlign::Baseline;
+    if (v == "space-between") return FlexAlign::SpaceBetween;
+    if (v == "space-around") return FlexAlign::SpaceAround;
+    if (v == "space-evenly") return FlexAlign::SpaceEvenly;
+    return FlexAlign::Normal;
+}
+
+bool parse_track(const std::string& raw, const LengthContext& ctx, GridTrack& out) {
+    std::string t = trim(raw);
+    out = GridTrack{};
+    if (t.empty()) return false;
+    if (ends_with(t, "fr") && t.find('(') == std::string::npos) {
+        out.fr = (float)std::atof(t.c_str());
+        out.min_auto = true;
+        return out.fr > 0;
+    }
+    if (starts_with(t, "minmax(") && t.back() == ')') {
+        std::vector<std::string> args = split_top_level(t.substr(7, t.size() - 8), ',');
+        GridTrack low, high;
+        if (args.size() != 2 || !parse_track(args[0], ctx, low) || !parse_track(args[1], ctx, high)) return false;
+        out.min = low.min;
+        out.min_auto = low.min_auto || low.fr > 0;
+        out.max = high.max;
+        out.max_auto = high.max_auto;
+        out.fr = high.fr;
+        return true;
+    }
+    if (t == "auto" || t == "min-content" || t == "max-content" || starts_with(t, "fit-content(")) {
+        out.min_auto = out.max_auto = true;
+        return true;
+    }
+    Length l;
+    if (!parse_length(t, ctx, l, false)) return false;
+    out.min = out.max = l;
+    return true;
+}
+
+bool parse_grid_template(const std::string& v, const LengthContext& ctx, GridTemplate& out) {
+    for (const std::string& raw : split_top_level(v, ' ')) {
+        std::string token = trim(raw);
+        if (token.empty() || token.find('[') != std::string::npos || token.find(']') != std::string::npos) continue;
+        if (starts_with(token, "repeat(") && token.back() == ')') {
+            std::vector<std::string> args = split_top_level(token.substr(7, token.size() - 8), ',');
+            GridTemplate inner;
+            if (args.size() != 2 || !parse_grid_template(args[1], ctx, inner) || inner.tracks.empty()) return false;
+            std::string count = trim(args[0]);
+            if (count == "auto-fill" || count == "auto-fit") {
+                out.auto_repeat = true;
+                out.auto_fit = count == "auto-fit";
+                out.repeat = inner.tracks;
+                out.repeat_at = out.tracks.size();
+            } else {
+                int n = std::clamp(std::atoi(count.c_str()), 1, 100);
+                for (int i = 0; i < n; i++) out.tracks.insert(out.tracks.end(), inner.tracks.begin(), inner.tracks.end());
+            }
+            continue;
+        }
+        GridTrack track;
+        if (!parse_track(token, ctx, track)) return false;
+        out.tracks.push_back(track);
+    }
+    return !out.tracks.empty() || out.auto_repeat;
 }
 
 bool is_inherited(const std::string& p) {
@@ -1092,6 +1205,7 @@ void copy_property(const std::string& p, ComputedStyle& d, const ComputedStyle& 
         d.display = s.display;
         d.table_cell = s.table_cell;
         d.flex_container = s.flex_container;
+        d.grid_container = s.grid_container;
         d.atomic = s.atomic;
     } else if (p == "float") {
         d.floating = s.floating;
@@ -2509,6 +2623,7 @@ private:
         if (prop == "display") {
             s.table_cell = false;
             s.flex_container = false;
+            s.grid_container = v.find("grid") != std::string::npos;
             s.atomic = false;
             if (v == "none" || v == "table-column" || v == "table-column-group") {
                 s.display = DisplayKind::None;
@@ -2638,6 +2753,41 @@ private:
             s.border_box = v == "border-box";
         } else if (prop == "flex-direction") {
             s.flex_column = starts_with(v, "column");
+            s.flex_reverse = ends_with(v, "-reverse");
+        } else if (prop == "flex-wrap") {
+            s.flex_wrap = starts_with(v, "wrap");
+        } else if (prop == "justify-content") {
+            s.justify_content = parse_flex_align(v);
+        } else if (prop == "align-items") {
+            s.align_items = parse_flex_align(v);
+        } else if (prop == "align-self") {
+            s.align_self = parse_flex_align(v);
+        } else if (prop == "flex-grow" || prop == "flex-shrink") {
+            float n = (float)std::atof(v.c_str());
+            if (n >= 0) (prop == "flex-grow" ? s.flex_grow : s.flex_shrink) = n;
+        } else if (prop == "flex-basis") {
+            Length l;
+            if (v == "auto" || v == "content") {
+                s.flex_basis = auto_length();
+            } else if (parse_length(v, ctx, l, false)) {
+                s.flex_basis = l;
+            }
+        } else if (prop == "order") {
+            s.order = std::atoi(v.c_str());
+        } else if (prop == "row-gap" || prop == "column-gap") {
+            Length l;
+            if (v == "normal" || parse_length(v, ctx, l, false)) (prop == "row-gap" ? s.row_gap : s.column_gap) = l;
+        } else if (prop == "grid-template-columns") {
+            auto grid = std::make_shared<GridTemplate>();
+            s.grid_columns = parse_grid_template(v, ctx, *grid) ? grid : nullptr;
+        } else if (prop == "grid-column-start" || prop == "grid-column-end") {
+            bool span = v.find("span") != std::string::npos;
+            int n = std::atoi((span ? trim(v.substr(v.find("span") + 4)) : v).c_str());
+            if (span) {
+                s.grid_column_span = std::clamp(n > 0 ? n : 1, 1, 100);
+            } else if (n != 0) {
+                (prop == "grid-column-start" ? s.grid_column_start : s.grid_column_end) = n;
+            }
         } else if (prop == "position") {
             if (v == "static") s.position = Position::Static;
             if (v == "relative") s.position = Position::Relative;
@@ -2782,7 +2932,7 @@ private:
         }
         if (s.masked) s.has_background = false;
 
-        if (parent.flex_container || out_of_flow) {
+        if (parent.flex_container || parent.grid_container || out_of_flow) {
             s.floating = false;
             s.float_right = false;
         }

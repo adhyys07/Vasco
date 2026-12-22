@@ -1,4 +1,5 @@
 #include "net/http.h"
+#include "net/adblock.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -232,6 +233,7 @@ bool send_all(Connection& conn, const std::string& data) {
 
 thread_local HttpProgress* t_progress = nullptr;
 thread_local bool t_revalidate = false;
+thread_local bool t_navigation = false;
 
 bool cancelled() { return t_progress && t_progress->cancel.load(); }
 
@@ -893,6 +895,10 @@ bool http_request(std::string method, const Url& url, std::string body,
             return false;
         }
 
+        if (!t_navigation && adblock_blocks(current)) {
+            err = "blocked by the ad blocker";
+            return false;
+        }
         if (!fetch_cached(method, current, body, content_type, referer, out, err)) return false;
 
         auto location = out.headers.find("location");
@@ -930,6 +936,8 @@ bool http_post(const Url& url, const std::string& body, const std::string& conte
 void http_set_thread_progress(HttpProgress* progress) { t_progress = progress; }
 
 void http_set_thread_revalidate(bool revalidate) { t_revalidate = revalidate; }
+
+void http_set_thread_navigation(bool navigation) { t_navigation = navigation; }
 
 void clear_cookies() {
     std::lock_guard<std::mutex> lock(cookie_mutex());

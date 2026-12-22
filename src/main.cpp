@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -22,7 +23,9 @@
 #include "dom/forms.h"
 #include "dom/html.h"
 #include "layout/layout.h"
+#include "net/adblock.h"
 #include "net/http.h"
+#include "net/profile.h"
 #include "net/url.h"
 #include "ui/chrome.h"
 #include "ui/findbar.h"
@@ -543,6 +546,11 @@ std::string settings_page(const Settings& s, const std::string& notice) {
     html += "</select></div><div class=\"row\"><input type=\"checkbox\" name=\"redirect_google\" value=\"1\"" +
             checked_attr(s.redirect_google) +
             "> Send Google searches to this search engine (Google blocks Vasco with a CAPTCHA)</div>"
+            "<h2>Ads and trackers</h2><div class=\"row\"><input type=\"checkbox\" name=\"block_ads\" value=\"1\"" +
+            checked_attr(s.block_ads) + "> Block ads and trackers <span class=\"muted\">(" +
+            std::to_string(adblock_rule_count()) + " rules, " + std::to_string(adblock_blocked_count()) +
+            " requests blocked since Vasco started)</span><br><span class=\"muted\">For more rules, save an "
+            "EasyList file as " + escape_html(profile_path("adblock.txt")) + " and restart Vasco.</span></div>"
             "<h2>Appearance</h2><div class=\"row\">Default zoom<br><select name=\"zoom\">";
     for (int level : zoom_levels()) {
         html += "<option value=\"" + std::to_string(level) + "\"" + selected_attr(level == s.default_zoom) + ">" +
@@ -656,6 +664,7 @@ void start_fetch(const std::shared_ptr<FetchJob>& job) {
     std::thread([job] {
         http_set_thread_progress(&job->progress);
         http_set_thread_revalidate(job->revalidate);
+        http_set_thread_navigation(true);
         if (job->post) {
             job->ok = http_post(job->url, job->body, "application/x-www-form-urlencoded", job->referer,
                                 job->response, job->final_url, job->err);
@@ -756,6 +765,43 @@ struct Browser {
     const Node* styled_active = nullptr;
     const Node* styled_focus = nullptr;
     bool dynamic_rules = false;
+
+    struct TextPos {
+        int run = -1;
+        size_t offset = 0;
+        bool inside = false;
+    };
+    struct PagePoint {
+        int x = 0, y = 0;
+    };
+    PagePoint sel_anchor, sel_focus;
+    bool selecting = false;
+    bool has_selection = false;
+    bool select_everything = false;
+
+    enum class PopupAction {
+        None, OpenLinkTab, CopyLink, Copy, SearchSelection, OpenImageTab, CopyImage,
+        Back, Forward, Reload, SelectAll, ViewSource, Paste, ChooseOption
+    };
+    struct PopupItem {
+        std::string label;
+        PopupAction action = PopupAction::None;
+        std::string arg;
+        bool enabled = true;
+        bool checked = false;
+    };
+    struct Popup {
+        bool open = false;
+        bool is_select = false;
+        const Node* node = nullptr;
+        int x = 0, y = 0, w = 0;
+        int first = 0;
+        int visible = 0;
+        int hover = -1;
+        std::vector<PopupItem> items;
+    };
+    Popup popup;
+    static constexpr int kPopupRow = 28;
     ScrollOffsets box_scroll;
     std::vector<TabState> tabs = std::vector<TabState>(1);
     int active_tab = 0;
@@ -1028,6 +1074,8 @@ struct Browser {
     }
 
     void show(const std::string& html, const Url& url, bool push_history) {
+        clear_selection();
+        close_popup();
         trusted_page = false;
         if (focused_control) {
             focused_control = nullptr;
@@ -1612,7 +1660,12 @@ struct Browser {
 
     void update_cursor() {
         if (mouse_x < 0 || mouse_y < 0) return;
-        if (mouse_y < kToolbarHeight || chrome.in_menu(mouse_x, mouse_y)) {
+        if (in_popup(mouse_x, mouse_y)) {
+            renderer.set_cursor(Cursor::Default);
+            set_hovered_link("");
+            return;
+        }
+        if (mouse_y < kToolbarHeight || chrome.in_menu(mouse_x, mouse_y) || chrome.in_suggestions(mouse_x, mouse_y)) {
             int part = chrome.cursor_at(mouse_x, mouse_y);
             renderer.set_cursor(part == 1 ? Cursor::Text : part == 2 ? Cursor::Pointer : Cursor::Default);
             set_hovered_link("");
@@ -1689,6 +1742,14 @@ struct Browser {
         mouse_x = x;
         mouse_y = y;
         if (chrome.hover(x, y)) needs_paint = true;
+        if (popup.open) {
+            int over = popup_item_at(x, y);
+            if (over >= 0 && over != popup.hover) {
+                popup.hover = over;
+                needs_paint = true;
+            }
+        }
+        drag_selection(x, y);
         update_cursor();
     }
 
@@ -1702,6 +1763,7 @@ struct Browser {
     }
 
     void scroll_by(int delta) {
+        close_popup();
         int before = scroll;
         scroll += delta;
         clamp_scroll();
@@ -1820,7 +1882,7 @@ struct Browser {
         switch (box.kind) {
             case WidgetKind::Checkbox: toggle_checkbox(node); break;
             case WidgetKind::Radio: check_radio(node); break;
-            case WidgetKind::Select: select_next_option(node); break;
+            case WidgetKind::Select: open_select_popup(box); return;
             case WidgetKind::Button:
                 if (is_submit_button(node)) {
                     submit(node);
@@ -1877,7 +1939,20 @@ struct Browser {
         after_js(true);
     }
 
-    void click(int mouse_x, int mouse_y) {
+    void click(int mouse_x, int mouse_y, int clicks = 1) {
+        if (popup.open) {
+            int index = popup_item_at(mouse_x, mouse_y);
+            if (index >= 0) {
+                choose_popup(index);
+            } else if (!in_popup(mouse_x, mouse_y)) {
+                close_popup();
+            }
+            return;
+        }
+        if (chrome.in_suggestions(mouse_x, mouse_y)) {
+            handle(chrome.click(mouse_x, mouse_y, renderer));
+            return;
+        }
         if (chrome.menu_open()) {
             handle(chrome.click(mouse_x, mouse_y, renderer));
             return;
@@ -1906,11 +1981,13 @@ struct Browser {
         int doc_y = to_css(mouse_y - kToolbarHeight) + scroll;
         Hit hit = hit_test(to_css(mouse_x), doc_y);
         press(hit.node);
+        clear_selection();
         if (hit.widget) {
             activate(hit.box);
             return;
         }
         blur_control();
+        if (hit.href.empty() && link_href(hit.node).empty()) begin_selection(to_css(mouse_x), doc_y, clicks);
 
         const Node* target = hit.node;
         std::string href = hit.href.empty() ? link_href(target) : hit.href;
@@ -1929,6 +2006,530 @@ struct Browser {
             return;
         }
         follow_link(href);
+    }
+
+    static std::string cut_utf8(const std::string& s, size_t n) {
+        if (s.size() <= n) return s;
+        while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+        return s.substr(0, n);
+    }
+
+    std::string fit_label(std::string text, int max_w, const FontKey& font) {
+        text = cut_utf8(text, 200);
+        if (renderer.measure(text, font) <= max_w) return text;
+        while (!text.empty() && renderer.measure(text + "...", font) > max_w) {
+            while (!text.empty() && ((unsigned char)text.back() & 0xC0) == 0x80) text.pop_back();
+            if (!text.empty()) text.pop_back();
+        }
+        return text + "...";
+    }
+
+    // ---- Text selection. Points are kept in page coordinates, so a relayout keeps the selection.
+
+    static bool selectable(const TextRun& run) {
+        return !run.hidden && !run.fixed && run.alpha > 0 && !run.text.empty();
+    }
+
+    size_t offset_in_run(const TextRun& run, int x) {
+        size_t i = 0;
+        int left = 0;
+        while (i < run.text.size()) {
+            size_t next = i + 1;
+            while (next < run.text.size() && ((unsigned char)run.text[next] & 0xC0) == 0x80) next++;
+            int right = renderer.measure(run.text.substr(0, next), run.font);
+            if (x < (left + right) / 2) return i;
+            left = right;
+            i = next;
+        }
+        return run.text.size();
+    }
+
+    // The character under a point, or the end of the last run before it in reading order.
+    TextPos text_pos_at(int x, int y) {
+        TextPos after;
+        const std::vector<TextRun>& texts = display_list.texts;
+        for (int i = 0; i < (int)texts.size(); i++) {
+            const TextRun& r = texts[i];
+            if (!selectable(r)) continue;
+            if (y >= r.y && y < r.y + r.h && x >= r.x && x < r.x + r.w) {
+                return TextPos{i, offset_in_run(r, x - r.x), true};
+            }
+            if (y >= r.y + r.h || (y >= r.y && x >= r.x + r.w)) after = TextPos{i, r.text.size(), false};
+        }
+        return after;
+    }
+
+    void begin_selection(int x, int y, int clicks) {
+        sel_anchor = PagePoint{x, y};
+        sel_focus = sel_anchor;
+        has_selection = false;
+        select_everything = false;
+        selecting = clicks < 2;
+        if (selecting) {
+            SDL_CaptureMouse(SDL_TRUE);
+            return;
+        }
+        TextPos at = text_pos_at(x, y);
+        if (at.run < 0 || !at.inside) return;
+        const TextRun& r = display_list.texts[at.run];
+        int left = r.x, right = r.x + r.w;
+        if (clicks >= 3) {
+            for (const TextRun& t : display_list.texts) {
+                if (!selectable(t) || t.y >= r.y + r.h || t.y + t.h <= r.y) continue;
+                left = std::min(left, t.x);
+                right = std::max(right, t.x + t.w);
+            }
+        }
+        sel_anchor = PagePoint{left, r.y + 1};
+        sel_focus = PagePoint{right, r.y + 1};
+        has_selection = true;
+        needs_paint = true;
+    }
+
+    void drag_selection(int mx, int my) {
+        if (!selecting) return;
+        if (!(SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK)) {
+            end_selection();
+            return;
+        }
+        int win_w = 0, win_h = 0;
+        renderer.window_size(win_w, win_h);
+        if (my < kToolbarHeight) {
+            scroll_by(-to_css(kToolbarHeight - my));
+        } else if (my > win_h - 4) {
+            scroll_by(to_css(my - win_h + 4));
+        }
+        int y = std::clamp(my, kToolbarHeight, std::max(kToolbarHeight, win_h - 1));
+        sel_focus = PagePoint{to_css(mx), to_css(y - kToolbarHeight) + scroll};
+        has_selection = std::abs(sel_focus.x - sel_anchor.x) > 2 || std::abs(sel_focus.y - sel_anchor.y) > 2;
+        needs_paint = true;
+    }
+
+    void end_selection() {
+        if (selecting) SDL_CaptureMouse(SDL_FALSE);
+        selecting = false;
+    }
+
+    void clear_selection() {
+        if (has_selection) needs_paint = true;
+        end_selection();
+        has_selection = false;
+        select_everything = false;
+    }
+
+    void select_all_text() {
+        clear_selection();
+        has_selection = !display_list.texts.empty();
+        select_everything = has_selection;
+        needs_paint = true;
+    }
+
+    bool selection_range(TextPos& from, TextPos& to) {
+        if (!has_selection || display_list.texts.empty()) return false;
+        if (select_everything) {
+            from = TextPos{0, 0, false};
+            to = TextPos{(int)display_list.texts.size() - 1, std::string::npos, false};
+            return true;
+        }
+        from = text_pos_at(sel_anchor.x, sel_anchor.y);
+        to = text_pos_at(sel_focus.x, sel_focus.y);
+        if (to.run < from.run || (to.run == from.run && to.offset < from.offset)) std::swap(from, to);
+        if (from.run < 0) from = TextPos{0, 0, false};
+        return to.run >= 0 && (from.run != to.run || from.offset != to.offset);
+    }
+
+    template <typename Visit>
+    void for_each_selected(Visit visit) {
+        TextPos from, to;
+        if (!selection_range(from, to)) return;
+        for (int i = from.run; i <= to.run && i < (int)display_list.texts.size(); i++) {
+            const TextRun& r = display_list.texts[i];
+            if (!selectable(r)) continue;
+            size_t a = i == from.run ? std::min(from.offset, r.text.size()) : 0;
+            size_t b = i == to.run ? std::min(to.offset, r.text.size()) : r.text.size();
+            if (a < b) visit(r, a, b);
+        }
+    }
+
+    std::string selected_text() {
+        std::string out;
+        const TextRun* prev = nullptr;
+        for_each_selected([&](const TextRun& r, size_t a, size_t b) {
+            if (prev) {
+                bool same_line = r.y < prev->y + prev->h && r.y + r.h > prev->y;
+                if (!same_line) {
+                    out += '\n';
+                } else if (r.x > prev->x + prev->w + 1) {
+                    out += ' ';
+                }
+            }
+            out.append(r.text, a, b - a);
+            prev = &r;
+        });
+        return out;
+    }
+
+    void copy_selection() {
+        std::string text = selected_text();
+        if (!text.empty()) SDL_SetClipboardText(text.c_str());
+    }
+
+    DisplayList selection_highlights() {
+        DisplayList dl;
+        const TextRun* prev = nullptr;
+        for_each_selected([&](const TextRun& r, size_t a, size_t b) {
+            int left = a == 0 ? 0 : renderer.measure(r.text.substr(0, a), r.font);
+            int right = b >= r.text.size() ? r.w : renderer.measure(r.text.substr(0, b), r.font);
+            if (prev && a == 0 && !dl.rects.empty() && r.y < prev->y + prev->h && r.y + r.h > prev->y) {
+                RectCmd& last = dl.rects.back();
+                int gap = r.x - (last.x + last.w);
+                if (gap > 0 && gap < 40) last.w += gap;
+            }
+            RectCmd box;
+            box.x = r.x + left;
+            box.y = r.y;
+            box.w = std::max(1, right - left);
+            box.h = r.h;
+            box.color = 0xB3D7FF;
+            box.layer = r.layer;
+            if (r.clip_w >= 0) {
+                box.clip_x = r.clip_x - left;
+                box.clip_y = r.clip_y;
+                box.clip_w = r.clip_w;
+                box.clip_h = r.clip_h;
+            }
+            dl.rects.push_back(box);
+            prev = &r;
+        });
+        return zoom == 100 ? dl : scale_list(dl, zoom);
+    }
+
+    // ---- Popups: the right-click menu and <select> lists.
+
+    static int popup_row_height(const PopupItem& item) { return item.label.empty() ? 9 : kPopupRow; }
+
+    int popup_total_height() const {
+        int h = 8;
+        int end = std::min((int)popup.items.size(), popup.first + popup.visible);
+        for (int i = popup.first; i < end; i++) h += popup_row_height(popup.items[i]);
+        return h;
+    }
+
+    bool in_popup(int mx, int my) const {
+        return popup.open && mx >= popup.x && mx < popup.x + popup.w && my >= popup.y &&
+               my < popup.y + popup_total_height();
+    }
+
+    int popup_item_at(int mx, int my) const {
+        if (!popup.open || mx < popup.x || mx >= popup.x + popup.w) return -1;
+        int y = popup.y + 4;
+        int end = std::min((int)popup.items.size(), popup.first + popup.visible);
+        for (int i = popup.first; i < end; i++) {
+            const PopupItem& item = popup.items[i];
+            int h = popup_row_height(item);
+            if (my >= y && my < y + h) return item.label.empty() || !item.enabled ? -1 : i;
+            y += h;
+        }
+        return -1;
+    }
+
+    void open_popup(int x, int y, std::vector<PopupItem> items, const Node* node, bool is_select, int min_w,
+                    int flip_y) {
+        int win_w = 0, win_h = 0;
+        renderer.window_size(win_w, win_h);
+        FontKey font;
+        font.px = 14;
+        font.bold = true;
+        int w = std::max(min_w, 160);
+        for (const PopupItem& item : items) w = std::max(w, renderer.measure(cut_utf8(item.label, 200), font) + 44);
+        w = std::min(w, std::max(160, win_w - 16));
+        popup = Popup{};
+        popup.open = true;
+        popup.is_select = is_select;
+        popup.node = node;
+        popup.items = std::move(items);
+        int room = std::max(kPopupRow + 8, win_h - kToolbarHeight - 8);
+        int used = 8;
+        for (const PopupItem& item : popup.items) {
+            if (popup.visible > 0 && used + popup_row_height(item) > room) break;
+            used += popup_row_height(item);
+            popup.visible++;
+        }
+        if (is_select) {
+            for (int i = 0; i < (int)popup.items.size(); i++) {
+                if (popup.items[i].checked) popup.hover = i;
+            }
+            if (popup.hover >= popup.visible) popup.first = popup.hover - popup.visible + 1;
+        }
+        int h = popup_total_height();
+        popup.w = w;
+        popup.x = std::max(4, std::min(x, win_w - w - 4));
+        popup.y = y + h <= win_h ? y : std::max(kToolbarHeight, flip_y - h);
+        needs_paint = true;
+    }
+
+    void close_popup() {
+        if (popup.open) needs_paint = true;
+        popup = Popup{};
+    }
+
+    void move_popup_hover(int step) {
+        int n = (int)popup.items.size();
+        if (n == 0) return;
+        int i = popup.hover;
+        for (int tries = 0; tries < n; tries++) {
+            i = i < 0 ? (step > 0 ? 0 : n - 1) : (i + step + n) % n;
+            if (!popup.items[i].label.empty() && popup.items[i].enabled) break;
+        }
+        popup.hover = i;
+        if (i < popup.first) popup.first = i;
+        if (i >= popup.first + popup.visible) popup.first = i - popup.visible + 1;
+        needs_paint = true;
+    }
+
+    bool popup_wheel(int wheel_y) {
+        if (!popup.open) return false;
+        if (!in_popup(mouse_x, mouse_y)) {
+            close_popup();
+            return false;
+        }
+        int max_first = std::max(0, (int)popup.items.size() - popup.visible);
+        popup.first = std::clamp(popup.first - wheel_y, 0, max_first);
+        needs_paint = true;
+        return true;
+    }
+
+    void choose_option(const Node* select, int index) {
+        if (!select || !in_document(select)) return;
+        std::vector<const Node*> options = select_options(select);
+        if (index < 0 || index >= (int)options.size()) return;
+        for (const Node* option : options) editable(option)->attrs.erase("selected");
+        editable(options[index])->attrs["selected"] = "";
+        Node* node = editable(select);
+        js.fire(node, "input", true, false);
+        js.fire(node, "change", true, false);
+        after_js(true);
+    }
+
+    void open_select_popup(const WidgetBox& box) {
+        std::vector<const Node*> options = select_options(box.node);
+        if (options.empty()) return;
+        const Node* chosen = selected_option(box.node);
+        std::vector<PopupItem> items;
+        for (size_t i = 0; i < options.size(); i++) {
+            PopupItem item;
+            item.label = collapse_whitespace(text_content(options[i]));
+            if (item.label.empty()) item.label = options[i]->attr("label");
+            if (item.label.empty()) item.label = " ";
+            item.action = PopupAction::ChooseOption;
+            item.arg = std::to_string(i);
+            item.enabled = !options[i]->attrs.count("disabled");
+            item.checked = options[i] == chosen;
+            items.push_back(item);
+        }
+        int left = box.x * zoom / 100;
+        int top = kToolbarHeight + (box.fixed ? box.y : box.y - scroll) * zoom / 100;
+        int bottom = top + box.h * zoom / 100;
+        open_popup(left, bottom, std::move(items), box.node, true, box.w * zoom / 100, top);
+    }
+
+    void right_click(int mx, int my) {
+        close_popup();
+        if (chrome.menu_open()) {
+            chrome.close_menu();
+            needs_paint = true;
+            return;
+        }
+        if (my < kToolbarHeight || find_bar.contains(mx, my)) return;
+        Hit hit = hit_test(to_css(mx), to_css(my - kToolbarHeight) + scroll);
+        std::vector<PopupItem> items;
+        std::string href = hit.widget ? "" : hit.href.empty() ? link_href(hit.node) : hit.href;
+        if (!href.empty() && lower(href.substr(0, 11)) != "javascript:") {
+            items.push_back(PopupItem{"Open link in new tab", PopupAction::OpenLinkTab, href});
+            items.push_back(PopupItem{"Copy link address", PopupAction::CopyLink, href});
+        }
+        if (hit.node && hit.node->type == NodeType::Element && hit.node->tag == "img") {
+            std::string src = pick_image_source(hit.node);
+            if (!src.empty()) {
+                items.push_back(PopupItem{"Open image in new tab", PopupAction::OpenImageTab, src});
+                items.push_back(PopupItem{"Copy image address", PopupAction::CopyImage, src});
+            }
+        }
+        std::string chosen = has_selection ? collapse_whitespace(selected_text()) : "";
+        if (!chosen.empty()) {
+            std::string shown = cut_utf8(chosen, 24);
+            if (shown.size() < chosen.size()) shown += "...";
+            items.push_back(PopupItem{"Copy", PopupAction::Copy, ""});
+            items.push_back(PopupItem{"Search for \"" + shown + "\"", PopupAction::SearchSelection, chosen});
+        }
+        const Node* field = nullptr;
+        if (hit.widget && (hit.box.kind == WidgetKind::TextField || hit.box.kind == WidgetKind::TextArea)) {
+            field = hit.box.node;
+            items.push_back(PopupItem{"Paste", PopupAction::Paste, ""});
+        }
+        if (!items.empty()) items.push_back(PopupItem{});
+        PopupItem back_item{"Back", PopupAction::Back, ""};
+        back_item.enabled = !history.empty();
+        PopupItem forward_item{"Forward", PopupAction::Forward, ""};
+        forward_item.enabled = !forward_history.empty();
+        items.push_back(back_item);
+        items.push_back(forward_item);
+        items.push_back(PopupItem{"Reload", PopupAction::Reload, ""});
+        items.push_back(PopupItem{});
+        items.push_back(PopupItem{"Select all", PopupAction::SelectAll, ""});
+        PopupItem source{"View page source", PopupAction::ViewSource, ""};
+        source.enabled = has_page;
+        items.push_back(source);
+        open_popup(mx, my, std::move(items), field, false, 0, my);
+    }
+
+    void choose_popup(int index) {
+        PopupItem item = popup.items[index];
+        const Node* node = popup.node;
+        close_popup();
+        Url target;
+        std::string err;
+        switch (item.action) {
+            case PopupAction::OpenLinkTab:
+            case PopupAction::OpenImageTab:
+                open_link_in_tab(item.arg, false);
+                break;
+            case PopupAction::CopyLink:
+            case PopupAction::CopyImage: {
+                std::string address = resolve_url(current, item.arg, target, err) ? target.to_string() : item.arg;
+                SDL_SetClipboardText(address.c_str());
+                break;
+            }
+            case PopupAction::Copy: copy_selection(); break;
+            case PopupAction::SearchSelection: {
+                std::string query = trim(cut_utf8(item.arg, 200));
+                if (!query.empty()) open_link_in_tab(settings.search_url(query), false);
+                break;
+            }
+            case PopupAction::Back: back(); break;
+            case PopupAction::Forward: forward(); break;
+            case PopupAction::Reload: reload(); break;
+            case PopupAction::SelectAll: select_all_text(); break;
+            case PopupAction::ViewSource: view_source(); break;
+            case PopupAction::Paste:
+                if (node && in_document(node)) {
+                    focus_control(node);
+                    if (char* clip = SDL_GetClipboardText()) {
+                        insert_text(editable(node), clip);
+                        SDL_free(clip);
+                        js.fire(node, "input", true, false);
+                        after_js(true);
+                    }
+                }
+                break;
+            case PopupAction::ChooseOption: choose_option(node, std::atoi(item.arg.c_str())); break;
+            case PopupAction::None: break;
+        }
+        needs_paint = true;
+    }
+
+    DisplayList popup_list() {
+        DisplayList dl;
+        if (!popup.open) return dl;
+        FontKey font;
+        font.px = 14;
+        int h = popup_total_height();
+        auto fill = [&](int x, int y, int w, int rh, uint32_t color) {
+            RectCmd r;
+            r.x = x;
+            r.y = y;
+            r.w = w;
+            r.h = rh;
+            r.color = color;
+            dl.rects.push_back(r);
+        };
+        fill(popup.x + 2, popup.y + 3, popup.w, h, 0xCFCFCF);
+        fill(popup.x, popup.y, popup.w, h, 0xFFFFFF);
+        fill(popup.x, popup.y, popup.w, 1, 0xB4B4B4);
+        fill(popup.x, popup.y + h - 1, popup.w, 1, 0xB4B4B4);
+        fill(popup.x, popup.y, 1, h, 0xB4B4B4);
+        fill(popup.x + popup.w - 1, popup.y, 1, h, 0xB4B4B4);
+        int line_h = renderer.line_height(font);
+        int y = popup.y + 4;
+        int end = std::min((int)popup.items.size(), popup.first + popup.visible);
+        for (int i = popup.first; i < end; i++) {
+            const PopupItem& item = popup.items[i];
+            int rh = popup_row_height(item);
+            if (item.label.empty()) {
+                fill(popup.x + 8, y + rh / 2, popup.w - 16, 1, 0xE0E0E0);
+                y += rh;
+                continue;
+            }
+            if (i == popup.hover && item.enabled) {
+                fill(popup.x + 1, y, popup.w - 2, rh, popup.is_select ? 0xD2E3FC : 0xEDEDED);
+            } else if (item.checked) {
+                fill(popup.x + 1, y, popup.w - 2, rh, 0xE8F0FE);
+            }
+            TextRun run;
+            run.font = font;
+            run.font.bold = item.checked;
+            run.text = fit_label(item.label, popup.w - 32, run.font);
+            run.color = item.enabled ? 0x1A1A1A : 0xA8A8A8;
+            run.x = popup.x + 14;
+            run.y = y + (rh - line_h) / 2;
+            run.w = renderer.measure(run.text, run.font);
+            run.h = line_h;
+            dl.texts.push_back(run);
+            y += rh;
+        }
+        int n = (int)popup.items.size();
+        if (n > popup.visible && popup.visible > 0) {
+            int track = h - 8;
+            int thumb = std::max(16, track * popup.visible / n);
+            int top = popup.y + 4 + (track - thumb) * popup.first / std::max(1, n - popup.visible);
+            fill(popup.x + popup.w - 7, top, 4, thumb, 0xB0B0B0);
+        }
+        return dl;
+    }
+
+    // ---- Address-bar suggestions from bookmarks and history.
+
+    void update_suggestions() {
+        auto bare = [](std::string address) {
+            address = lower(address);
+            for (const std::string prefix : {"https://", "http://", "www."}) {
+                if (address.compare(0, prefix.size(), prefix) == 0) address.erase(0, prefix.size());
+            }
+            return address;
+        };
+        std::vector<Suggestion> found;
+        std::string query = bare(trim(chrome.text()));
+        if (chrome.focused() && !query.empty()) {
+            struct Scored {
+                int score;
+                Suggestion item;
+            };
+            std::vector<Scored> scored;
+            std::unordered_set<std::string> seen;
+            auto consider = [&](const std::string& address, const std::string& title, int bonus) {
+                if (address.empty() || !seen.insert(address).second) return;
+                std::string plain = bare(address);
+                int score = -1;
+                if (plain.compare(0, query.size(), query) == 0) {
+                    score = 100;
+                } else if (plain.find(query) != std::string::npos) {
+                    score = 60;
+                } else if (lower(title).find(query) != std::string::npos) {
+                    score = 40;
+                }
+                if (score >= 0) scored.push_back(Scored{score + bonus, Suggestion{title, address}});
+            };
+            for (const Bookmark& b : settings.bookmarks) consider(b.url, b.title, 20);
+            int checked = 0;
+            for (auto it = settings.history.rbegin(); it != settings.history.rend() && checked < 5000; ++it, ++checked) {
+                consider(it->url, it->title, 0);
+            }
+            std::stable_sort(scored.begin(), scored.end(),
+                             [](const Scored& a, const Scored& b) { return a.score > b.score; });
+            for (size_t i = 0; i < scored.size() && i < 6; i++) found.push_back(scored[i].item);
+        }
+        chrome.set_suggestions(std::move(found));
+        needs_paint = true;
     }
 
     void follow_link(const std::string& href) {
@@ -2472,6 +3073,8 @@ struct Browser {
             settings.show_home_button = query_param(path, "home_button") == "1";
             settings.show_link_preview = query_param(path, "link_preview") == "1";
             settings.redirect_google = query_param(path, "redirect_google") == "1";
+            settings.block_ads = query_param(path, "block_ads") == "1";
+            adblock_set_enabled(settings.block_ads);
             chrome.set_show_home(settings.show_home_button);
         }
         if (query_param(path, "clear_history") == "1") {
@@ -2490,8 +3093,29 @@ struct Browser {
         return notice;
     }
 
-    // Browser-wide keys, checked before the address bar, the find bar or the page see the key.
     bool shortcut(SDL_Keycode key, bool ctrl, bool shift, bool alt) {
+        if (popup.open) {
+            switch (key) {
+                case SDLK_ESCAPE:
+                    close_popup();
+                    return true;
+                case SDLK_UP:
+                case SDLK_DOWN:
+                    move_popup_hover(key == SDLK_DOWN ? 1 : -1);
+                    return true;
+                case SDLK_RETURN:
+                case SDLK_KP_ENTER:
+                    if (popup.hover >= 0 && popup.items[popup.hover].enabled) {
+                        choose_popup(popup.hover);
+                    } else {
+                        close_popup();
+                    }
+                    return true;
+                default:
+                    close_popup();
+                    break;
+            }
+        }
         if (key == SDLK_ESCAPE && chrome.menu_open()) {
             chrome.close_menu();
             needs_paint = true;
@@ -2509,6 +3133,14 @@ struct Browser {
                     } else {
                         open_find();
                     }
+                    return true;
+                case SDLK_c:
+                    if (chrome.focused() || find_bar.focused() || focused_control) return false;
+                    copy_selection();
+                    return true;
+                case SDLK_a:
+                    if (chrome.focused() || find_bar.focused() || focused_control) return false;
+                    select_all_text();
                     return true;
                 case SDLK_d: toggle_bookmark(); return true;
                 case SDLK_h: open_internal("history"); return true;
@@ -2599,11 +3231,15 @@ struct Browser {
         Rect page{0, kToolbarHeight, w, h - kToolbarHeight};
         int dy = kToolbarHeight - (int)std::lround(scroll * zoom / 100.0);
         renderer.fill_rect(page, display_list.background);
-        if (find_matches.empty()) {
+        DisplayList marks = find_matches.empty() ? DisplayList{} : find_highlights();
+        if (has_selection) {
+            DisplayList chosen = selection_highlights();
+            marks.rects.insert(marks.rects.end(), chosen.rects.begin(), chosen.rects.end());
+        }
+        if (marks.rects.empty()) {
             renderer.draw_list(page_list(), 0, dy, page, kToolbarHeight);
         } else {
             DisplayList marked = page_list();
-            DisplayList marks = find_highlights();
             marked.rects.insert(marked.rects.end(), marks.rects.begin(), marks.rects.end());
             renderer.draw_list(marked, 0, dy, page, kToolbarHeight);
         }
@@ -2615,7 +3251,9 @@ struct Browser {
         }
         chrome.set_tabs(tab_titles(), active_tab);
         renderer.draw_list(chrome.build(w, renderer), 0, 0, Rect{0, 0, w, kToolbarHeight});
+        renderer.draw_list(chrome.build_suggestions(renderer), 0, 0, Rect{0, 0, w, h});
         if (chrome.menu_open()) renderer.draw_list(chrome.build_menu(renderer), 0, 0, Rect{0, 0, w, h});
+        if (popup.open) renderer.draw_list(popup_list(), 0, 0, Rect{0, 0, w, h});
         if (screenshot) {
             if (renderer.save_screenshot(screenshot)) {
                 std::printf("saved %s\n", screenshot);
@@ -2694,6 +3332,8 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    adblock_load();
+    adblock_set_enabled(startup.block_ads);
     Browser browser;
     browser.settings = startup;
     browser.chrome.set_show_home(startup.show_home_button);
@@ -2776,6 +3416,7 @@ int main(int argc, char* argv[]) {
                     break;
 
                 case SDL_MOUSEWHEEL:
+                    if (browser.popup_wheel(event.wheel.y)) break;
                     if (SDL_GetModState() & KMOD_CTRL) {
                         if (event.wheel.y != 0) browser.zoom_step(event.wheel.y > 0 ? 1 : -1);
                     } else {
@@ -2787,21 +3428,28 @@ int main(int argc, char* argv[]) {
 
                 case SDL_MOUSEBUTTONDOWN:
                     if (event.button.button == SDL_BUTTON_LEFT) {
-                        browser.click(event.button.x, event.button.y);
+                        browser.click(event.button.x, event.button.y, event.button.clicks);
                         browser.update_cursor();
                     } else if (event.button.button == SDL_BUTTON_MIDDLE) {
                         browser.middle_click(event.button.x, event.button.y);
+                        browser.update_cursor();
+                    } else if (event.button.button == SDL_BUTTON_RIGHT) {
+                        browser.right_click(event.button.x, event.button.y);
                         browser.update_cursor();
                     }
                     break;
 
                 case SDL_MOUSEBUTTONUP:
-                    if (event.button.button == SDL_BUTTON_LEFT) browser.release_active();
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        browser.release_active();
+                        browser.end_selection();
+                    }
                     break;
 
                 case SDL_TEXTINPUT:
                     if (browser.chrome.focused()) {
                         browser.chrome.text_input(event.text.text);
+                        if (browser.chrome.take_edited()) browser.update_suggestions();
                         browser.needs_paint = true;
                     } else if (browser.find_bar.focused()) {
                         browser.find_action(browser.find_bar.text_input(event.text.text));
@@ -2823,6 +3471,7 @@ int main(int argc, char* argv[]) {
                     }
                     if (browser.chrome.focused()) {
                         browser.handle(browser.chrome.key_down(key, ctrl));
+                        if (browser.chrome.take_edited()) browser.update_suggestions();
                         break;
                     }
                     if (browser.focused_control) {

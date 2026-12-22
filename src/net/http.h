@@ -31,3 +31,4 @@ struct HttpProgress {
 
 void http_set_thread_progress(HttpProgress* progress);
 void http_set_thread_revalidate(bool revalidate);
+void http_set_thread_navigation(bool navigation);

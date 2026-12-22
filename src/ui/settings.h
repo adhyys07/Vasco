@@ -31,6 +31,7 @@ struct Settings {
     bool show_home_button = true;
     bool show_link_preview = true;
     bool redirect_google = true;
+    bool block_ads = true;
     std::map<std::string, int> site_zoom;
     std::vector<Bookmark> bookmarks;
     std::vector<HistoryEntry> history;

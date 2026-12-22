@@ -214,6 +214,81 @@ bool has_token(const std::string& list, const std::string& token) {
     return false;
 }
 
+bool has_module_script(const Node* node) {
+    if (node->type == NodeType::Element && node->tag == "script" && lower(trim(node->attr("type"))) == "module") {
+        return true;
+    }
+    for (const auto& child : node->children) {
+        if (has_module_script(child.get())) return true;
+    }
+    return false;
+}
+
+bool is_zero_opacity(std::string value) {
+    value = lower(trim(value));
+    size_t bang = value.find('!');
+    if (bang != std::string::npos) value = trim(value.substr(0, bang));
+    if (!value.empty() && value.back() == '%') value.pop_back();
+    if (value.empty()) return false;
+    char* end = nullptr;
+    double number = std::strtod(value.c_str(), &end);
+    return end && *end == '\0' && number == 0.0;
+}
+
+bool strip_zero_opacity(const std::string& style, std::string& out) {
+    std::vector<std::string> parts;
+    std::string current;
+    int depth = 0;
+    char quote = 0;
+    for (char c : style) {
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '(') {
+            depth++;
+        } else if (c == ')' && depth > 0) {
+            depth--;
+        } else if (c == ';' && depth == 0) {
+            parts.push_back(current);
+            current.clear();
+            continue;
+        }
+        current += c;
+    }
+    parts.push_back(current);
+    bool removed = false;
+    out.clear();
+    for (const std::string& part : parts) {
+        size_t colon = part.find(':');
+        if (colon != std::string::npos && lower(trim(part.substr(0, colon))) == "opacity" &&
+            is_zero_opacity(part.substr(colon + 1))) {
+            removed = true;
+            continue;
+        }
+        if (trim(part).empty()) continue;
+        if (!out.empty()) out += ';';
+        out += part;
+    }
+    return removed;
+}
+
+int reveal_script_hidden(Node* node) {
+    int revealed = 0;
+    if (node->type == NodeType::Element) {
+        auto it = node->attrs.find("style");
+        if (it != node->attrs.end()) {
+            std::string cleaned;
+            if (strip_zero_opacity(it->second, cleaned)) {
+                it->second = cleaned;
+                revealed++;
+            }
+        }
+    }
+    for (const auto& child : node->children) revealed += reveal_script_hidden(child.get());
+    return revealed;
+}
+
 const Node* find_refresh(const Node* node) {
     if (node->type == NodeType::Element) {
         if (node->tag == "template" || node->tag == "noscript") return nullptr;
@@ -765,6 +840,8 @@ struct Browser {
     const Node* styled_active = nullptr;
     const Node* styled_focus = nullptr;
     bool dynamic_rules = false;
+    DynamicSelectors dynamic_selectors;
+    StyleResolver style_resolver;
 
     struct TextPos {
         int run = -1;
@@ -885,8 +962,61 @@ struct Browser {
         for (const auto& child : node->children) collect_stylesheets(child.get(), budget);
     }
 
+    void find_stylesheet_links(const Node* node, std::vector<Url>& urls) {
+        if (node->type == NodeType::Element) {
+            if (node->tag == "template" || node->tag == "noscript" || node->tag == "style") return;
+            const std::string& href = node->attr("href");
+            if (node->tag == "link" && has_token(node->attr("rel"), "stylesheet") &&
+                !has_token(node->attr("rel"), "alternate") && !href.empty()) {
+                Url url;
+                std::string err;
+                if (resolve_url(current, href, url, err) && !is_extension_url(url) &&
+                    !css_cache.count(url.to_string())) {
+                    urls.push_back(url);
+                }
+            }
+        }
+        for (const auto& child : node->children) find_stylesheet_links(child.get(), urls);
+    }
+
+    void prefetch_stylesheets() {
+        if (!document) return;
+        std::vector<Url> found;
+        find_stylesheet_links(document.get(), found);
+        std::vector<Url> urls;
+        std::unordered_set<std::string> seen;
+        for (const Url& url : found) {
+            if ((int)urls.size() >= kStylesheetBudget) break;
+            if (seen.insert(url.to_string()).second) urls.push_back(url);
+        }
+        if (urls.size() < 2) return;
+        std::vector<HttpResponse> responses(urls.size());
+        std::vector<char> ok(urls.size(), 0);
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> workers;
+        size_t count = std::min<size_t>(6, urls.size());
+        for (size_t i = 0; i < count; i++) {
+            workers.emplace_back([&] {
+                for (size_t k = next++; k < urls.size(); k = next++) {
+                    Url final_url;
+                    std::string err;
+                    ok[k] = http_get(urls[k], responses[k], final_url, err) && responses[k].status < 400;
+                }
+            });
+        }
+        for (std::thread& worker : workers) worker.join();
+        for (size_t k = 0; k < urls.size(); k++) {
+            if (!ok[k]) continue;
+            std::string key = urls[k].to_string();
+            std::printf("css: %s (%zu bytes)\n", key.c_str(), responses[k].body.size());
+            css_cache[key] = std::move(responses[k].body);
+        }
+    }
+
     void load_stylesheets() {
+        style_resolver.reset();
         stylesheets.clear();
+        prefetch_stylesheets();
         int budget = kStylesheetBudget;
         for (const ExtensionStylesheet& sheet : extensions.stylesheets_for(current)) {
             add_sheet(sheet.css, sheet.base, {}, 0, budget);
@@ -1094,6 +1224,7 @@ struct Browser {
         hover_node = active_node = nullptr;
         styled_hover = styled_active = styled_focus = nullptr;
         dynamic_rules = false;
+        style_resolver.reset();
         box_scroll.clear();
 
         styles.clear();
@@ -1106,6 +1237,10 @@ struct Browser {
         favicon = -2;
         favicon_shown = false;
         document = parse_html(html);
+        if (has_module_script(document.get())) {
+            int revealed = reveal_script_hidden(document.get());
+            if (revealed > 0) std::printf("revealed %d elements waiting for module scripts\n", revealed);
+        }
 
         int w = 0, h = 0;
         viewport(w, h);
@@ -1500,19 +1635,32 @@ struct Browser {
     void relayout() {
         int w = 0, h = 0;
         viewport(w, h);
-                js.set_viewport(w, h);
+        js.set_viewport(w, h);
         double now = animation_clock_ms();
-        bool state_changed = dynamic_rules && (hover_node != styled_hover || active_node != styled_active ||
-                                               focused_control != styled_focus);
-        if (w != styled_width || h != styled_height || state_changed) {
+        std::vector<const Node*> roots;
+        bool full = w != styled_width || h != styled_height || !style_resolver.ready();
+        bool partial = !full && dynamic_state_matters(&roots);
+        if (partial && roots.empty()) {
+            full = true;
+            partial = false;
+        }
+        if (full || partial) {
             if (hover_node && !in_document(hover_node)) hover_node = nullptr;
             if (active_node && !in_document(active_node)) active_node = nullptr;
             set_dynamic_state(hover_node, active_node, focused_control);
-            StyleMap previous = std::move(styles);
-            styles = compute_styles(document.get(), stylesheets, w, h);
+            StyleMap previous;
+            if (full) {
+                previous = std::move(styles);
+                style_resolver.build(stylesheets, w, h);
+                styles = style_resolver.compute(document.get());
+                dynamic_selectors.build(stylesheets);
+                dynamic_rules = !dynamic_selectors.empty();
+            } else {
+                previous = styles;
+                style_resolver.restyle(roots, styles);
+            }
             set_dynamic_state(nullptr, nullptr, nullptr);
             animator.restyled(previous, styles, now);
-            dynamic_rules = uses_dynamic_pseudos(stylesheets);
             styled_hover = hover_node;
             styled_active = active_node;
             styled_focus = focused_control;
@@ -1705,18 +1853,58 @@ struct Browser {
     void set_hover(const Node* node) {
         if (node == hover_node) return;
         hover_node = node;
-        if (dynamic_rules) relayout();
+        if (dynamic_state_matters()) relayout();
     }
 
     void press(const Node* node) {
         active_node = node;
-        if (dynamic_rules) relayout();
+        if (dynamic_state_matters()) relayout();
     }
 
     void release_active() {
         if (!active_node) return;
         active_node = nullptr;
-        if (dynamic_rules) relayout();
+        if (dynamic_state_matters()) relayout();
+    }
+
+    bool state_nodes_changed(const Node* before, const Node* after, std::vector<const Node*>& changed) const {
+        if (before == after) return true;
+        if ((before && !in_document(before)) || (after && !in_document(after))) return false;
+        std::unordered_set<const Node*> old_chain, new_chain;
+        for (const Node* n = before; n; n = n->parent) old_chain.insert(n);
+        for (const Node* n = after; n; n = n->parent) new_chain.insert(n);
+        for (const Node* n = before; n; n = n->parent) {
+            if (n == before || !new_chain.count(n)) changed.push_back(n);
+        }
+        for (const Node* n = after; n; n = n->parent) {
+            if (n == after || !old_chain.count(n)) changed.push_back(n);
+        }
+        return true;
+    }
+
+    bool dynamic_state_matters(std::vector<const Node*>* roots_out = nullptr) {
+        if (!dynamic_rules) return false;
+        if (hover_node == styled_hover && active_node == styled_active && focused_control == styled_focus) {
+            return false;
+        }
+        std::vector<const Node*> hovered, activated, focused, roots;
+        if (!state_nodes_changed(styled_hover, hover_node, hovered) ||
+            !state_nodes_changed(styled_active, active_node, activated) ||
+            !state_nodes_changed(styled_focus, focused_control, focused)) {
+            if (roots_out) roots_out->clear();
+            return true;
+        }
+        dynamic_selectors.affected(hovered, DynamicSelectors::kHover, roots);
+        dynamic_selectors.affected(activated, DynamicSelectors::kActive, roots);
+        dynamic_selectors.affected(focused, DynamicSelectors::kFocus, roots);
+        if (!roots.empty()) {
+            if (roots_out) *roots_out = std::move(roots);
+            return true;
+        }
+        styled_hover = hover_node;
+        styled_active = active_node;
+        styled_focus = focused_control;
+        return false;
     }
 
     bool scroll_box_at(int mx, int my, int delta) {
@@ -2622,6 +2810,7 @@ struct Browser {
         hover_node = active_node = nullptr;
         styled_hover = styled_active = styled_focus = nullptr;
         dynamic_rules = false;
+        style_resolver.reset();
         box_scroll.clear();
         page_source.clear();
         page_title.clear();
@@ -3374,7 +3563,7 @@ int main(int argc, char* argv[]) {
         browser.wait_for_navigation(30000);
         for (int round = 0; round < 3 && browser.images.pending() > 0; round++) {
             browser.images.wait(8000);
-            browser.images_arrived();  // may lay out and ask for more images
+            browser.images_arrived();
         }
         for (int i = 0; i < 50; i++) {
             int wait = browser.next_timer_delay();

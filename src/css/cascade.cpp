@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <tuple>
 
 namespace {
@@ -1318,11 +1319,7 @@ bool substitute_vars(const std::string& value, const CssVariables* vars, std::st
         std::string name = trim(inner.substr(0, comma));
 
         std::string piece;
-        const std::string* found = nullptr;
-        if (vars) {
-            auto it = vars->find(name);
-            if (it != vars->end()) found = &it->second;
-        }
+        const std::string* found = vars ? vars->find(name) : nullptr;
         if (found) {
             piece = *found;
         } else if (comma != std::string::npos) {
@@ -1471,6 +1468,8 @@ bool nth_match(int a, int b, int k) {
 
 class Matcher {
 public:
+    void clear() { cache_.clear(); }
+
     const std::vector<std::string>& classes(const Node* el) {
         auto it = cache_.find(el);
         if (it != cache_.end()) return it->second;
@@ -2346,9 +2345,39 @@ public:
     }
 
     void run(const Node* document, StyleMap& out) {
+        matcher_.clear();
+        ancestor_keys_.clear();
         if (!document) return;
         ComputedStyle initial;
         for (const auto& child : document->children) visit(child.get(), initial, out);
+    }
+
+    void restyle(const Node* el, StyleMap& out) {
+        static const ComputedStyle initial;
+        if (!el || el->type != NodeType::Element) return;
+        const Node* parent = element_parent(el);
+        const ComputedStyle* parent_style = &initial;
+        if (parent) {
+            auto it = out.find(parent);
+            if (it == out.end() || it->second.display == DisplayKind::None) return;
+            parent_style = &it->second;
+        }
+        erase_subtree(el, out);
+        std::vector<const Node*> chain;
+        for (const Node* p = parent; p; p = element_parent(p)) chain.push_back(p);
+        root_font_px_ = 16;
+        if (!chain.empty()) {
+            auto root = out.find(chain.back());
+            if (root != out.end() && chain.back()->tag == "html") root_font_px_ = std::max(1, root->second.font_px);
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) enter(*it, 1);
+        visit(el, *parent_style, out);
+        for (const Node* p : chain) enter(p, -1);
+    }
+
+    void forget() {
+        matcher_.clear();
+        ancestor_keys_.clear();
     }
 
     void apply_extra(const std::vector<Declaration>& decls, ComputedStyle& s, const ComputedStyle& parent,
@@ -2384,6 +2413,7 @@ private:
         const StyleRule* rule;
         int origin;
         int order;
+        std::vector<size_t> ancestors;
     };
 
     struct Matched {
@@ -2394,8 +2424,13 @@ private:
         int index;
     };
 
-    std::unordered_map<std::string, std::vector<Entry>> by_id_, by_class_, by_tag_;
-    std::vector<Entry> universal_;
+    struct Index {
+        std::unordered_map<std::string, std::vector<Entry>> by_id, by_class, by_tag, by_attr;
+        std::vector<Entry> universal;
+    };
+
+    Index normal_, pseudo_;
+    std::unordered_map<size_t, int> ancestor_keys_;
     Matcher matcher_;
     int vw_, vh_;
     int root_font_px_ = 16;
@@ -2416,15 +2451,32 @@ private:
             for (const Selector& selector : rule.selectors) {
                 const CompoundSelector& last = selector.parts.back();
                 if (!last.pseudo_element.empty()) pseudo_rules_ = true;
-                Entry entry{&selector, &rule, origin, rule_order};
+                Entry entry{&selector, &rule, origin, rule_order, {}};
+                for (size_t i = 0; i + 1 < selector.parts.size(); i++) {
+                    char combinator = selector.combinators[i];
+                    if (combinator != ' ' && combinator != '>') continue;
+                    const CompoundSelector& c = selector.parts[i];
+                    if (!c.id.empty()) entry.ancestors.push_back(key_hash('#', c.id));
+                    for (const std::string& name : c.classes) entry.ancestors.push_back(key_hash('.', name));
+                    if (!c.tag.empty()) entry.ancestors.push_back(key_hash('<', c.tag));
+                }
+                Index& index = last.pseudo_element.empty() ? normal_ : pseudo_;
+                bool root = false;
+                for (const PseudoClass& p : last.pseudos) {
+                    if (p.kind == PseudoKind::Root) root = true;
+                }
                 if (!last.id.empty()) {
-                    by_id_[last.id].push_back(entry);
+                    index.by_id[last.id].push_back(entry);
                 } else if (!last.classes.empty()) {
-                    by_class_[last.classes[0]].push_back(entry);
+                    index.by_class[last.classes[0]].push_back(entry);
                 } else if (!last.tag.empty()) {
-                    by_tag_[last.tag].push_back(entry);
+                    index.by_tag[last.tag].push_back(entry);
+                } else if (root) {
+                    index.by_tag["html"].push_back(entry);
+                } else if (!last.attributes.empty()) {
+                    index.by_attr[last.attributes[0].name].push_back(entry);
                 } else {
-                    universal_.push_back(entry);
+                    index.universal.push_back(entry);
                 }
             }
         }
@@ -2440,13 +2492,62 @@ private:
             stored.before_node = make_pseudo(node, stored, "before", out);
             stored.after_node = make_pseudo(node, stored, "after", out);
         }
+        bool has_elements = false;
+        for (const auto& child : node->children) {
+            if (child->type == NodeType::Element) has_elements = true;
+        }
+        if (!has_elements) return;
+        enter(node, 1);
         for (const auto& child : node->children) visit(child.get(), stored, out);
+        enter(node, -1);
+    }
+
+    static void erase_subtree(const Node* node, StyleMap& out) {
+        if (node->type != NodeType::Element) return;
+        auto it = out.find(node);
+        if (it != out.end()) {
+            const Node* before = it->second.before_node.get();
+            const Node* after = it->second.after_node.get();
+            if (before) out.erase(before);
+            if (after) out.erase(after);
+            out.erase(node);
+        }
+        for (const auto& child : node->children) erase_subtree(child.get(), out);
+    }
+
+    static size_t key_hash(char kind, const std::string& name) {
+        return std::hash<std::string>()(name) * 31 + (unsigned char)kind;
+    }
+
+    void count_key(size_t key, int delta) {
+        auto it = ancestor_keys_.find(key);
+        if (it == ancestor_keys_.end()) {
+            if (delta > 0) ancestor_keys_.emplace(key, delta);
+            return;
+        }
+        it->second += delta;
+        if (it->second <= 0) ancestor_keys_.erase(it);
+    }
+
+    void enter(const Node* el, int delta) {
+        count_key(key_hash('<', el->tag), delta);
+        const std::string& id = el->attr("id");
+        if (!id.empty()) count_key(key_hash('#', id), delta);
+        for (const std::string& name : matcher_.classes(el)) count_key(key_hash('.', name), delta);
+    }
+
+    bool ancestors_possible(const Entry& entry) const {
+        for (size_t key : entry.ancestors) {
+            if (ancestor_keys_.find(key) == ancestor_keys_.end()) return false;
+        }
+        return true;
     }
 
     void collect(const std::vector<Entry>& list, const Node* el, const std::string& pseudo,
                  std::vector<Matched>& matched) {
         for (const Entry& entry : list) {
             if (entry.selector->parts.back().pseudo_element != pseudo) continue;
+            if (!entry.ancestors.empty() && !ancestors_possible(entry)) continue;
             if (!matcher_.matches(*entry.selector, el)) continue;
             int index = 0;
             for (const Declaration& decl : entry.rule->declarations) {
@@ -2480,18 +2581,27 @@ private:
     }
 
     void gather(const Node* el, const std::string& pseudo, std::vector<Matched>& matched) {
+        const Index& index = pseudo.empty() ? normal_ : pseudo_;
         const std::string& id = el->attr("id");
         if (!id.empty()) {
-            auto it = by_id_.find(id);
-            if (it != by_id_.end()) collect(it->second, el, pseudo, matched);
+            auto it = index.by_id.find(id);
+            if (it != index.by_id.end()) collect(it->second, el, pseudo, matched);
         }
-        for (const std::string& name : matcher_.classes(el)) {
-            auto it = by_class_.find(name);
-            if (it != by_class_.end()) collect(it->second, el, pseudo, matched);
+        if (!index.by_class.empty()) {
+            for (const std::string& name : matcher_.classes(el)) {
+                auto it = index.by_class.find(name);
+                if (it != index.by_class.end()) collect(it->second, el, pseudo, matched);
+            }
         }
-        auto tag_it = by_tag_.find(el->tag);
-        if (tag_it != by_tag_.end()) collect(tag_it->second, el, pseudo, matched);
-        collect(universal_, el, pseudo, matched);
+        auto tag_it = index.by_tag.find(el->tag);
+        if (tag_it != index.by_tag.end()) collect(tag_it->second, el, pseudo, matched);
+        if (!index.by_attr.empty()) {
+            for (const auto& attr : el->attrs) {
+                auto it = index.by_attr.find(attr.first);
+                if (it != index.by_attr.end()) collect(it->second, el, pseudo, matched);
+            }
+        }
+        collect(index.universal, el, pseudo, matched);
     }
 
     ComputedStyle compute(const Node* el, const ComputedStyle& parent) {
@@ -2588,13 +2698,13 @@ private:
             }
             if (!vars) {
                 if (current) {
-                    auto it = current->find(prop);
-                    if (it != current->end() && it->second == value) continue;
+                    const std::string* have = current->find(prop);
+                    if (have && *have == value) continue;
                 }
-                vars = s.variables ? std::make_shared<CssVariables>(*s.variables)
-                                   : std::make_shared<CssVariables>();
+                vars = std::make_shared<CssVariables>();
+                vars->parent = s.variables;
             }
-            (*vars)[prop] = value;
+            vars->own[prop] = value;
         }
         if (vars) s.variables = vars;
     }
@@ -2978,6 +3088,41 @@ StyleMap compute_styles(const Node* document, const std::vector<Stylesheet>& aut
     return styles;
 }
 
+struct StyleResolver::Impl {
+    Impl(const std::vector<Stylesheet>& sheets, int vw, int vh) : engine(sheets, vw, vh) {}
+    StyleEngine engine;
+};
+
+StyleResolver::StyleResolver() = default;
+StyleResolver::~StyleResolver() = default;
+
+void StyleResolver::build(const std::vector<Stylesheet>& author_sheets, int viewport_width, int viewport_height) {
+    impl_ = std::make_unique<Impl>(author_sheets, viewport_width, viewport_height);
+}
+
+void StyleResolver::reset() { impl_.reset(); }
+
+StyleMap StyleResolver::compute(const Node* document) {
+    StyleMap styles;
+    if (impl_) impl_->engine.run(document, styles);
+    return styles;
+}
+
+void StyleResolver::restyle(const std::vector<const Node*>& roots, StyleMap& styles) {
+    if (!impl_) return;
+    impl_->engine.forget();
+    for (const Node* root : roots) {
+        bool covered = false;
+        for (const Node* other : roots) {
+            if (other == root) continue;
+            for (const Node* p = root->parent; p; p = p->parent) {
+                if (p == other) covered = true;
+            }
+        }
+        if (!covered) impl_->engine.restyle(root, styles);
+    }
+}
+
 void apply_declarations(const std::vector<Declaration>& declarations, const ComputedStyle& parent,
                         int viewport_width, int viewport_height, int root_font_px, ComputedStyle& s) {
     StyleEngine engine(viewport_width, viewport_height);
@@ -3035,4 +3180,112 @@ bool uses_dynamic_pseudos(const std::vector<Stylesheet>& sheets) {
         }
     }
     return false;
+}
+
+static int dynamic_kinds(const CompoundSelector& c) {
+    int kinds = 0;
+    for (const PseudoClass& p : c.pseudos) {
+        if (p.kind == PseudoKind::Hover) kinds |= DynamicSelectors::kHover;
+        if (p.kind == PseudoKind::Active) kinds |= DynamicSelectors::kActive;
+        if (p.kind == PseudoKind::Focus || p.kind == PseudoKind::FocusWithin) kinds |= DynamicSelectors::kFocus;
+        for (const CompoundSelector& arg : p.args) kinds |= dynamic_kinds(arg);
+    }
+    return kinds;
+}
+
+void DynamicSelectors::build(const std::vector<Stylesheet>& sheets) {
+    parts_.clear();
+    for (const Stylesheet& sheet : sheets) {
+        for (const StyleRule& rule : sheet.rules) {
+            for (const Selector& selector : rule.selectors) {
+                for (size_t i = 0; i < selector.parts.size(); i++) {
+                    const CompoundSelector& c = selector.parts[i];
+                    int kinds = dynamic_kinds(c);
+                    if (!kinds) continue;
+                    Part part;
+                    part.compound = c;
+                    part.kinds = kinds;
+                    part.bare = c.tag.empty() && c.id.empty() && c.classes.empty() && c.attributes.empty();
+                    if (i + 1 < selector.parts.size()) {
+                        part.combinator = selector.combinators[i];
+                        if (part.bare) part.next = selector.parts[i + 1];
+                    }
+                    parts_.push_back(std::move(part));
+                }
+            }
+        }
+    }
+}
+
+namespace {
+
+bool any_descendant(Matcher& matcher, const CompoundSelector& c, const Node* el, bool children_only) {
+    for (const auto& child : el->children) {
+        if (child->type != NodeType::Element) continue;
+        if (matcher.compound(c, child.get())) return true;
+        if (!children_only && any_descendant(matcher, c, child.get(), false)) return true;
+    }
+    return false;
+}
+
+bool related_match(Matcher& matcher, const CompoundSelector& next, char combinator, const Node* el) {
+    if (combinator == ' ' || combinator == '>') return any_descendant(matcher, next, el, combinator == '>');
+    const Node* parent = el->parent;
+    if (!parent) return false;
+    bool after = false;
+    for (const auto& child : parent->children) {
+        if (child.get() == el) {
+            after = true;
+            continue;
+        }
+        if (!after || child->type != NodeType::Element) continue;
+        if (matcher.compound(next, child.get())) return true;
+        if (combinator == '+') return false;
+    }
+    return false;
+}
+
+}  // namespace
+
+void DynamicSelectors::affected(const std::vector<const Node*>& elements, int kinds,
+                                std::vector<const Node*>& roots) const {
+    if (parts_.empty() || elements.empty()) return;
+    DynamicState saved = g_dynamic;
+    Matcher matcher;
+    for (const Node* el : elements) {
+        if (!el || el->type != NodeType::Element) continue;
+        bool self = false;
+        bool siblings = false;
+        for (const Part& part : parts_) {
+            if (!(part.kinds & kinds)) continue;
+            bool sibling_part = part.combinator == '+' || part.combinator == '~';
+            if (self && (siblings || !sibling_part)) continue;
+            g_dynamic = DynamicState{el, el, el};
+            bool matched = matcher.compound(part.compound, el);
+            if (!matched) {
+                g_dynamic = DynamicState{};
+                matched = matcher.compound(part.compound, el);
+            }
+            if (!matched) continue;
+            if (part.bare && part.combinator) {
+                g_dynamic = saved;
+                if (!related_match(matcher, part.next, part.combinator, el)) continue;
+            }
+            self = true;
+            if (sibling_part) siblings = true;
+            if (siblings) break;
+        }
+        if (!self) continue;
+        roots.push_back(el);
+        if (!siblings || !el->parent) continue;
+        bool after = false;
+        for (const auto& child : el->parent->children) {
+            if (child.get() == el) {
+                after = true;
+                continue;
+            }
+            if (after && child->type == NodeType::Element) roots.push_back(child.get());
+        }
+    }
+    g_dynamic = saved;
 }

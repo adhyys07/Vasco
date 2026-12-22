@@ -129,6 +129,36 @@ void free_frames(std::vector<SDL_Surface*>& frames) {
     frames.clear();
 }
 
+void remove_svg_elements(std::string& svg, const std::string& tag) {
+    std::string open = "<" + tag;
+    std::string close = "</" + tag + ">";
+    size_t pos = 0;
+    while ((pos = svg.find(open, pos)) != std::string::npos) {
+        size_t after = pos + open.size();
+        if (after < svg.size() && !std::isspace((unsigned char)svg[after]) && svg[after] != '>' && svg[after] != '/') {
+            pos = after;
+            continue;
+        }
+        size_t tag_end = svg.find('>', after);
+        if (tag_end == std::string::npos) break;
+        size_t end = tag_end + 1;
+        if (svg[tag_end - 1] != '/') {
+            size_t closing = svg.find(close, tag_end);
+            if (closing == std::string::npos) break;
+            end = closing + close.size();
+        }
+        svg.erase(pos, end - pos);
+    }
+}
+
+std::string clean_svg(const std::string& bytes) {
+    if (bytes.find("<mask") == std::string::npos && bytes.find("<clipPath") == std::string::npos) return bytes;
+    std::string svg = bytes;
+    remove_svg_elements(svg, "mask");
+    remove_svg_elements(svg, "clipPath");
+    return svg;
+}
+
 void decode(const std::string& bytes, const std::string& mime, const std::string& path, Decoded& out) {
     if (bytes.empty() || bytes.size() > (size_t)INT32_MAX) return;
     SDL_RWops* rw = SDL_RWFromConstMem(bytes.data(), (int)bytes.size());
@@ -137,10 +167,13 @@ void decode(const std::string& bytes, const std::string& mime, const std::string
     bool svg = mime.find("svg") != std::string::npos || IMG_isSVG(rw);
 
     if (svg) {
-        SDL_Surface* s = to_argb(IMG_LoadSVG_RW(rw));
+        std::string cleaned = clean_svg(bytes);
+        SDL_RWops* svg_rw = SDL_RWFromConstMem(cleaned.data(), (int)cleaned.size());
+        SDL_Surface* s = svg_rw ? to_argb(IMG_LoadSVG_RW(svg_rw)) : nullptr;
+        if (svg_rw) SDL_RWclose(svg_rw);
         if (s) {
             out.frames.push_back(s);
-            out.svg = bytes;  
+            out.svg = std::move(cleaned);
         }
     } else if (IMG_isGIF(rw) || IMG_isWEBP(rw)) {
         IMG_Animation* anim = IMG_LoadAnimation_RW(rw, 0);

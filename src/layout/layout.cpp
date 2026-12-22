@@ -563,6 +563,7 @@ private:
     int max_right_ = 0;
     int first_baseline_ = -1;
     bool needs_relayout_ = false;
+    bool positioned_child_ = false;
 
     const ComputedStyle* style_of(const Node* node) const {
         auto it = styles_.find(node);
@@ -635,6 +636,11 @@ private:
             return;
         }
         if (tag == "img" || tag == "svg") {
+            if (tag == "img" && !positioned_child_ && depth_ < kMaxNesting &&
+                (s.position == Position::Absolute || s.position == Position::Fixed)) {
+                layout_positioned_replaced(node, s, parent);
+                return;
+            }
             layout_replaced(node, s, parent);
             return;
         }
@@ -1615,7 +1621,37 @@ private:
         }
 
         LineBox b = wrap_child(node, s, m, *child, width);
-        int border_w = width + inner;
+        place_positioned(std::move(b), s, m, width + inner, fixed, cb_left, cb_right, cb_top, cw);
+    }
+
+    void layout_positioned_replaced(const Node* node, const ComputedStyle& s, const Inline& parent) {
+        if (alpha_ <= 0) return;
+        bool fixed = s.position == Position::Fixed;
+        int cb_left = fixed ? 0 : pos_left_;
+        int cb_right = fixed ? (view_width_ > 0 ? view_width_ : view_right_) : pos_right_;
+        int cb_top = fixed ? 0 : pos_top_;
+        int cw = std::max(1, cb_right - cb_left);
+        auto child = std::make_unique<LayoutEngine>(styles_, metrics_, focused_, 0, cw, depth_ + 1, images_);
+        child->lists_ = lists_;
+        child->view_height_ = view_height_;
+        child->view_width_ = view_width_;
+        child->scroll_offsets_ = scroll_offsets_;
+        child->positioned_child_ = true;
+        child->visit(node, parent);
+        child->flush_line();
+        child->emit_positioned();
+        next_layer_ = std::max(next_layer_, child->next_layer_);
+        int width = std::clamp(child->max_right_, 1, cw);
+        LineBox b = wrap_child(node, plain_style(), BoxMetrics{}, *child, width);
+        place_positioned(std::move(b), s, BoxMetrics{}, width, fixed, cb_left, cb_right, cb_top, cw);
+    }
+
+    void place_positioned(LineBox b, const ComputedStyle& s, const BoxMetrics& m, int border_w, bool fixed,
+                          int cb_left, int cb_right, int cb_top, int cw) {
+        bool has_l = !s.left_len.is_auto();
+        bool has_r = !s.right_len.is_auto();
+        int l = s.left_len.resolve(cw);
+        int r = s.right_len.resolve(cw);
         int static_x = s.display == DisplayKind::Inline ? cursor_x_ : left_;
         if (has_l && has_r && !s.width.is_auto() && m.margin_auto[3] && m.margin_auto[1]) {
             b.box.x = cb_left + l + std::max(0, (cw - l - r - border_w) / 2);

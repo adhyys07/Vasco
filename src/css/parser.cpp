@@ -592,6 +592,83 @@ void parse_keyframes(const std::string& prelude, const std::string& s, size_t be
     if (!rule.frames.empty()) out.keyframes.push_back(std::move(rule));
 }
 
+std::string resolve_nested(const std::string& parent, const std::string& nested) {
+    std::vector<std::string> parents = split_commas(parent);
+    std::string out;
+    for (const std::string& child : split_commas(nested)) {
+        if (child.empty()) continue;
+        for (const std::string& p : parents) {
+            if (p.empty()) continue;
+            std::string full;
+            bool has_amp = false;
+            size_t i = 0;
+            while (i < child.size()) {
+                char c = child[i];
+                if (c == '"' || c == '\'') {
+                    size_t end = skip_string(child, i);
+                    full.append(child, i, end - i);
+                    i = end;
+                    continue;
+                }
+                if (c == '&') {
+                    full += p;
+                    has_amp = true;
+                } else {
+                    full += c;
+                }
+                i++;
+            }
+            if (!has_amp) full = p + " " + child;
+            if (!out.empty()) out += ", ";
+            out += full;
+        }
+    }
+    return out;
+}
+
+void parse_style_block(const std::string& s, size_t begin, size_t end, const std::string& selector,
+                       const std::vector<std::string>& media, Stylesheet& out, int depth) {
+    StyleRule rule;
+    if (parse_selector_list(selector, rule.selectors)) {
+        rule.declarations = parse_declarations(s.substr(begin, end - begin));
+        rule.media = media;
+        if (!rule.declarations.empty()) out.rules.push_back(std::move(rule));
+    }
+    if (depth >= kMaxNesting) return;
+    size_t i = begin;
+    while (i < end) {
+        while (i < end && (is_space(s[i]) || s[i] == ';' || s[i] == '}')) i++;
+        if (i >= end) break;
+        size_t stop = prelude_end(s, i, end);
+        if (stop >= end || s[stop] != '{') {
+            i = stop + 1;
+            continue;
+        }
+        std::string prelude = trim(s.substr(i, stop - i));
+        size_t close = block_end(s, stop, end);
+        size_t inner_begin = stop + 1;
+        size_t inner_end = std::min(close, end);
+        if (!prelude.empty() && prelude[0] == '@') {
+            size_t name_end = 1;
+            while (name_end < prelude.size() && !is_space(prelude[name_end]) && prelude[name_end] != '(') {
+                name_end++;
+            }
+            std::string name = to_lower(prelude.substr(0, name_end));
+            if (name == "@media") {
+                std::vector<std::string> nested = media;
+                nested.push_back(trim(prelude.substr(name_end)));
+                parse_style_block(s, inner_begin, inner_end, selector, nested, out, depth + 1);
+            } else if (name == "@supports" || name == "@layer" || name == "@scope") {
+                parse_style_block(s, inner_begin, inner_end, selector, media, out, depth + 1);
+            }
+        } else if (!prelude.empty()) {
+            std::string resolved = resolve_nested(selector, prelude);
+            if (!resolved.empty()) parse_style_block(s, inner_begin, inner_end, resolved, media, out, depth + 1);
+        }
+        i = close + 1;
+    }
+}
+
 void parse_rules(const std::string& s, size_t begin, size_t end,
                  const std::vector<std::string>& media, Stylesheet& out, int depth) {
     size_t i = begin;
@@ -636,12 +713,7 @@ void parse_rules(const std::string& s, size_t begin, size_t end,
                 }
             }
         } else {
-            StyleRule rule;
-            if (parse_selector_list(prelude, rule.selectors)) {
-                rule.declarations = parse_declarations(s.substr(inner_begin, inner_end - inner_begin));
-                rule.media = media;
-                if (!rule.declarations.empty()) out.rules.push_back(std::move(rule));
-            }
+            parse_style_block(s, inner_begin, inner_end, prelude, media, out, depth);
         }
         i = close + 1;
     }

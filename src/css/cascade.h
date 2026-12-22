@@ -36,7 +36,18 @@ inline Length auto_length() {
     return l;
 }
 
-using CssVariables = std::map<std::string, std::string>;
+struct CssVariables {
+    std::shared_ptr<const CssVariables> parent;
+    std::unordered_map<std::string, std::string> own;
+
+    const std::string* find(const std::string& name) const {
+        for (const CssVariables* v = this; v; v = v->parent.get()) {
+            auto it = v->own.find(name);
+            if (it != v->own.end()) return &it->second;
+        }
+        return nullptr;
+    }
+};
 
 enum class Cursor {
     Auto, Default, None, Pointer, Text, VerticalText, Wait, Progress, Help, ContextMenu,
@@ -232,6 +243,21 @@ using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 StyleMap compute_styles(const Node* document, const std::vector<Stylesheet>& author_sheets,
                         int viewport_width, int viewport_height);
 
+class StyleResolver {
+public:
+    StyleResolver();
+    ~StyleResolver();
+    void build(const std::vector<Stylesheet>& author_sheets, int viewport_width, int viewport_height);
+    void reset();
+    bool ready() const { return impl_ != nullptr; }
+    StyleMap compute(const Node* document);
+    void restyle(const std::vector<const Node*>& roots, StyleMap& styles);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 void apply_declarations(const std::vector<Declaration>& declarations, const ComputedStyle& parent,
                         int viewport_width, int viewport_height, int root_font_px, ComputedStyle& s);
 
@@ -241,3 +267,25 @@ void select_elements(const Node* root, const std::vector<Selector>& selectors, b
 
 void set_dynamic_state(const Node* hover, const Node* active, const Node* focus);
 bool uses_dynamic_pseudos(const std::vector<Stylesheet>& sheets);
+
+class DynamicSelectors {
+public:
+    static constexpr int kHover = 1;
+    static constexpr int kActive = 2;
+    static constexpr int kFocus = 4;
+
+    void build(const std::vector<Stylesheet>& sheets);
+    bool empty() const { return parts_.empty(); }
+    void affected(const std::vector<const Node*>& elements, int kinds, std::vector<const Node*>& roots) const;
+
+private:
+    struct Part {
+        CompoundSelector compound;
+        int kinds = 0;
+        bool bare = false;
+        char combinator = 0;
+        CompoundSelector next;
+    };
+
+    std::vector<Part> parts_;
+};

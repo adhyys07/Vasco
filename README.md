@@ -1,85 +1,113 @@
 # Vasco
 
-Vasco is a web browser built from scratch in C++17, with SDL2 for the window and
-SDL2_ttf for text. It is a learning project: the module skeleton is in place and
-the pipeline stages are being filled in one at a time.
+**Vasco** is a web browser built from scratch in **C++17**, made as a learning project. It does its own networking, HTML parsing, CSS, layout and painting, runs JavaScript, and plays video and audio, without using an existing browser engine.
 
-## Layout
+---
 
-Sources are grouped by pipeline stage. Data flows top to bottom:
+## What It Does
 
-| Directory      | Role                                                         |
-| -------------- | ------------------------------------------------------------ |
-| `src/net/`     | `url` parsing/resolution, `http` fetching                    |
-| `src/dom/`     | `dom` node tree, `html` tokenizer and tree builder           |
-| `src/layout/`  | `style` resolution, `layout` box/line building               |
-| `src/ui/`      | `render` — SDL2 window, font metrics, display-list painting   |
-| `src/main.cpp` | CLI argument handling and the browser event loop             |
+1. Fetches pages over **HTTP and HTTPS** (with cookies, caching, redirects, gzip and brotli)
+2. Parses **HTML** into a DOM tree
+3. Applies **CSS**: selectors, the cascade, flexbox, grid, positioning, transforms, web fonts, animations and Shadow DOM styles (`:host`, `::slotted`, slots)
+4. Runs **JavaScript** with QuickJS, including DOM APIs, `fetch`, timers, Web Workers, custom elements and observers
+5. Draws **`<canvas>`** 2D graphics (paths, gradients, text, images, `toDataURL`)
+6. Shows **`<iframe>`** pages and **SVG** images
+7. Plays **`<video>` and `<audio>`** with FFmpeg, including HLS (`.m3u8`) streams and Media Source Extensions for streaming sites
+8. Lays the page out and paints it in an **SDL2** window, only redrawing what changed
 
-Project headers are included relative to the `src` root, so the path reads the
-same from any file:
+**You type a URL → Vasco builds the page itself.**
 
-```cpp
-#include "net/url.h"
-#include "dom/html.h"
-#include "layout/layout.h"
+### Browser features
+
+- Tabs, back/forward, reload, zoom and find-in-page
+- Incognito windows
+- Bookmarks, history (`Ctrl H`), downloads (`Ctrl J`) and a settings page (`about:settings`)
+- Password manager: offers to save logins and fills them in later. Passwords are encrypted with your Windows account (`about:passwords`)
+- Picture-in-picture for videos (right-click a video)
+- Reader view (`F9`) and DevTools with a console and element tree (`F12`)
+- Dark mode for the browser, and an optional dark mode for pages
+- Reopens your tabs on start, and after a crash
+- Built-in ad and tracker blocking
+- Extensions (`--load-extension`)
+- Sends Google searches to another search engine, and YouTube links to an Invidious front-end (both optional, because Google shows Vasco a CAPTCHA)
+
+### What doesn't work
+
+- Sites that need DRM (Netflix, Spotify, Prime Video and others) can't play. DRM needs a licensed component that open-source and independent browsers can't get.
+- Big web apps can still render incorrectly or not at all, and some CSS is missing.
+- Pages inside `<iframe>`s don't run JavaScript.
+- Text inside inline SVG doesn't show, and CSS `skew()` has no effect.
+
+---
+
+## 🛠 Tech Stack
+
+- **Language:** C++17
+- **Window and graphics:** SDL2, SDL2_ttf, SDL2_image, FreeType
+- **Networking:** OpenSSL (HTTPS), zlib and brotli (compressed pages)
+- **JavaScript:** QuickJS-ng
+- **Media:** FFmpeg (libavformat, libavcodec, libswscale, libswresample)
+- **Build:** CMake + Ninja, MSYS2 MinGW64 on Windows
+
+
+## Running Locally
+
+Install the dependencies in an **MSYS2 MinGW64** shell:
+
+```bash
+pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja \
+  mingw-w64-x86_64-pkgconf mingw-w64-x86_64-SDL2 mingw-w64-x86_64-SDL2_ttf \
+  mingw-w64-x86_64-SDL2_image mingw-w64-x86_64-freetype mingw-w64-x86_64-openssl \
+  mingw-w64-x86_64-zlib mingw-w64-x86_64-brotli mingw-w64-x86_64-quickjs-ng \
+  mingw-w64-x86_64-ffmpeg
 ```
 
-## Dependencies
+Then build and run (from the same MinGW64 shell, so the DLLs are found):
 
-SDL2 and SDL2_ttf. On Windows via MSYS2 (MINGW64 shell):
-
-```sh
-pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake \
-                   mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf \
-                   mingw-w64-x86_64-SDL2 mingw-w64-x86_64-SDL2_ttf
+```bash
+git clone https://github.com/adhyys07/Vasco.git
+cd Vasco
+cmake -S . -B build -G Ninja
+cmake --build build -j 2
+./build/minibrowser.exe
 ```
 
-CMake locates both through `pkg-config`, falling back to `find_package`.
+The default build type is `RelWithDebInfo`. A Debug build works too, but big pages get very slow.
 
-## Build
+To run the tests (unit tests plus a few screenshot checks):
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
+```bash
+cd build
+ctest --output-on-failure
 ```
 
-## Run
+GitHub Actions builds Vasco and runs these tests on every push.
 
-```sh
-./build/minibrowser.exe                 # default page, opens a window
-./build/minibrowser.exe <url>           # load a specific url
-./build/minibrowser.exe --dump          # fetch and print the DOM, no window
-./build/minibrowser.exe <url> --dump
+### Command-line options
+
+```bash
+./build/minibrowser.exe <url>                       # open a page
+./build/minibrowser.exe --incognito                 # private window
+./build/minibrowser.exe --dump <url>                # print the page's DOM, no window
+./build/minibrowser.exe --screenshot out.png <url>  # save a screenshot and exit
+./build/minibrowser.exe --load-extension <folder>   # load an unpacked extension
+./build/minibrowser.exe --disable-extensions
 ```
 
-The default page is `http://info.cern.ch/hypertext/WWW/TheProject.html`.
+---
 
-| Input                  | Action              |
-| ---------------------- | ------------------- |
-| up / down              | scroll by a line    |
-| page up / page down    | scroll by a page    |
-| space                  | scroll down a page  |
-| home / end             | jump to top/bottom  |
-| mouse wheel            | scroll              |
-| left click on a link   | follow it           |
-| backspace              | go back             |
-| `r`                    | reload              |
-| `q` / escape           | quit                |
+## For Developers
 
-## Status
+Contributions are welcome!
 
-Scaffolding compiles and links; most pipeline stages are still stubs.
+You can help with:
+- CSS and layout features
+- Web APIs that sites need (JavaScript in iframes is next)
+- Performance on big pages
+- Bug fixes and crash reports (please include the URL)
 
-- [ ] `net/url` — `parse_url` and `resolve_url` report "not implemented"
-- [ ] `net/http` — no sockets yet; `http_get` always returns HTTP 200 with a
-      test page compiled into the binary, so the rest of the pipeline can be
-      debugged offline. `max_redirects` is ignored.
-- [ ] `dom/dom` — `find_first` and `text_content` are stubs; `dump_tree` works
-- [ ] `dom/html` — `parse_html` returns an empty tree
-- [ ] `layout/style` — style resolution
-- [ ] `layout/layout` — `layout_document` returns an empty display list
-- [ ] `ui/render` — `Renderer::init` and painting
+---
 
-So `--dump` currently prints `#document` with no children: the 865 bytes it
-reports are the built-in page, and `parse_html` discards them.
+## For Transparency
+
+AI (Claude) was used in this project to write, debug and test code, alongside my own work. Changes were reviewed and built before being committed.

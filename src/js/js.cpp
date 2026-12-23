@@ -2,7 +2,10 @@
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <SDL.h>
 #include <quickjs.h>
+
+#include <cstring>
 
 #include <algorithm>
 #include <cctype>
@@ -24,6 +27,8 @@
 #include "dom/html.h"
 #include "ext/json.h"
 #include "js/prelude.h"
+#include "js/worker.h"
+#include "ui/canvas.h"
 #include "layout/style.h"
 #include "net/http.h"
 #include "net/storage.h"
@@ -68,8 +73,11 @@ struct JsState {
     Animator* animator = nullptr;
     MediaManager* media = nullptr;
     LayoutBridge* layout = nullptr;
+    std::function<void(const std::string&, const std::string&)> console;
     std::vector<std::shared_ptr<AsyncHttp>> http_jobs;
     int next_http = 1;
+    std::vector<std::shared_ptr<WorkerThread>> workers;
+    int next_worker = 1;
     std::string phase = "loading";
     Node* document = nullptr;
     Url url;
@@ -87,6 +95,8 @@ struct JsState {
     std::vector<std::pair<std::string, std::string>> import_map;
     bool dirty = false;
     bool sheets_dirty = false;
+    std::vector<const Node*> restyle_roots;
+    bool restyle_overflow = false;
     bool has_navigation = false;
     Url navigation;
     std::chrono::steady_clock::time_point deadline;
@@ -103,7 +113,7 @@ struct JsState {
     Node* unwrap(JSValueConst value) const;
 
     bool connected(const Node* node) const;
-    void touch(const Node* node, bool subtree);
+    void touch(const Node* node, bool subtree, bool restyle = true);
     Node* adopt(std::unique_ptr<Node> node);
     std::unique_ptr<Node> take(Node* node);
     void insert(Node* parent, std::unique_ptr<Node> child, Node* before);
@@ -346,7 +356,7 @@ JSValue set_text_content(JSContext* ctx, JsState& S, Node* n, int argc, JSValueC
     std::string value = argc > 0 && !JS_IsNull(argv[0]) ? to_std(ctx, argv[0]) : std::string();
     if (n->type == NodeType::Text) {
         n->text = value;
-        S.touch(n, false);
+        S.touch(n, false, false);
     } else if (n->type == NodeType::Element) {
         S.clear_children(n);
         if (!value.empty()) S.insert(n, Node::make_text(value), nullptr);
@@ -357,7 +367,7 @@ JSValue set_text_content(JSContext* ctx, JsState& S, Node* n, int argc, JSValueC
 JSValue set_text_data(JSContext* ctx, JsState& S, Node* n, int argc, JSValueConst* argv) {
     if (n->type == NodeType::Text) {
         n->text = arg(ctx, argc, argv, 0);
-        S.touch(n, false);
+        S.touch(n, false, false);
     }
     return JS_UNDEFINED;
 }
@@ -649,7 +659,11 @@ struct ApiFunction {
 
 const ApiFunction kApi[] = {
     {"log", 2, API_FN {
-         std::printf("[js %s] %s\n", arg(ctx, argc, argv, 0).c_str(), arg(ctx, argc, argv, 1).c_str());
+         std::string level = arg(ctx, argc, argv, 0);
+         std::string text = arg(ctx, argc, argv, 1);
+         std::printf("[js %s] %s\n", level.c_str(), text.c_str());
+         JsState* S = state_of(ctx);
+         if (S && S->console) S->console(level, text);
          return JS_UNDEFINED;
      }},
     {"url", 0, API_FN { return str(ctx, state_of(ctx)->url.to_string()); }},
@@ -1020,6 +1034,372 @@ const ApiFunction kApi[] = {
          if (!S->layout || !node) return str(ctx, "");
          return str(ctx, S->layout->layout_variable(node, arg(ctx, argc, argv, 1)));
      }},
+    {"worker", 5, API_FN {
+         JsState* S = state_of(ctx);
+         std::string op = arg(ctx, argc, argv, 0);
+         int32_t id = 0;
+         if (op == "start") {
+             int alive = 0;
+             for (auto& w : S->workers) alive += w->finished ? 0 : 1;
+             if (alive >= 16) return JS_ThrowRangeError(ctx, "Too many workers on this page");
+             Url target;
+             std::string err;
+             if (!parse_url(arg(ctx, argc, argv, 1), target, err)) return JS_ThrowSyntaxError(ctx, "Invalid worker URL");
+             auto w = std::make_shared<WorkerThread>();
+             w->id = S->next_worker++;
+             w->url = target;
+             w->referer = S->url;
+             w->source = arg(ctx, argc, argv, 2);
+             w->module = arg(ctx, argc, argv, 3) == "module";
+             w->name = arg(ctx, argc, argv, 4);
+             S->workers.push_back(w);
+             start_worker(w);
+             return JS_NewInt32(ctx, w->id);
+         }
+         if (argc > 1) JS_ToInt32(ctx, &id, argv[1]);
+         if (op == "post") {
+             for (auto& w : S->workers) {
+                 if (w->id != id) continue;
+                 std::lock_guard<std::mutex> lock(w->m);
+                 w->inbox.push_back(arg(ctx, argc, argv, 2));
+                 w->wake.notify_one();
+             }
+             return JS_UNDEFINED;
+         }
+         if (op == "stop") {
+             for (auto it = S->workers.begin(); it != S->workers.end(); ++it) {
+                 if ((*it)->id != id) continue;
+                 (*it)->stop = true;
+                 (*it)->wake.notify_one();
+                 S->workers.erase(it);
+                 break;
+             }
+             return JS_UNDEFINED;
+         }
+         JSValue events = JS_NewArray(ctx);
+         uint32_t n = 0;
+         for (auto it = S->workers.begin(); it != S->workers.end();) {
+             auto& w = *it;
+             std::deque<std::pair<std::string, std::string>> out;
+             bool finished = w->finished;
+             {
+                 std::lock_guard<std::mutex> lock(w->m);
+                 out.swap(w->outbox);
+             }
+             for (auto& e : out) {
+                 JSValue item = JS_NewArray(ctx);
+                 JS_SetPropertyUint32(ctx, item, 0, JS_NewInt32(ctx, w->id));
+                 JS_SetPropertyUint32(ctx, item, 1, str(ctx, e.first));
+                 JS_SetPropertyUint32(ctx, item, 2, str(ctx, e.second));
+                 JS_SetPropertyUint32(ctx, events, n++, item);
+             }
+             if (finished) {
+                 JSValue item = JS_NewArray(ctx);
+                 JS_SetPropertyUint32(ctx, item, 0, JS_NewInt32(ctx, w->id));
+                 JS_SetPropertyUint32(ctx, item, 1, str(ctx, "closed"));
+                 JS_SetPropertyUint32(ctx, item, 2, str(ctx, ""));
+                 JS_SetPropertyUint32(ctx, events, n++, item);
+                 it = S->workers.erase(it);
+             } else {
+                 ++it;
+             }
+         }
+         return events;
+     }},
+    {"canvas", 10, API_FN {
+         Node* node = argc > 1 ? state_of(ctx)->unwrap(argv[1]) : nullptr;
+         std::string op = arg(ctx, argc, argv, 0);
+         if (!node) return JS_UNDEFINED;
+         auto num = [&](int i, double fallback = 0) {
+             double v = fallback;
+             if (i < argc && !JS_IsUndefined(argv[i])) JS_ToFloat64(ctx, &v, argv[i]);
+             return std::isfinite(v) ? v : fallback;
+         };
+         auto flag = [&](int i) { return i < argc && JS_ToBool(ctx, argv[i]); };
+         if (op == "loadImage") {
+             canvas::request_image(node);
+             return JS_UNDEFINED;
+         }
+         if (op == "imageSize") {
+             int w = 0, h = 0;
+             if (CanvasSurface* c = canvas::get(node, false)) {
+                 w = c->width();
+                 h = c->height();
+             } else if (SDL_Surface* s = canvas::image_for(node)) {
+                 w = s->w;
+                 h = s->h;
+             } else {
+                 return JS_NULL;
+             }
+             JSValue a = JS_NewArray(ctx);
+             JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, w));
+             JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, h));
+             return a;
+         }
+         CanvasSurface* c = canvas::get(node, true);
+         if (!c) return JS_UNDEFINED;
+         CanvasState& st = c->state();
+         auto drew = [&]() {
+             canvas::mark_dirty(node);
+             return JS_UNDEFINED;
+         };
+         if (op == "size") {
+             c->resize((int)num(2, 300), (int)num(3, 150));
+             return drew();
+         }
+         if (op == "save") { c->save(); return JS_UNDEFINED; }
+         if (op == "restore") { c->restore(); return JS_UNDEFINED; }
+         if (op == "reset") {
+             std::fill(c->pixels().begin(), c->pixels().end(), 0u);
+             c->reset();
+             return drew();
+         }
+         if (op == "transform" || op == "setTransform") {
+             double v[6];
+             for (int i = 0; i < 6; i++) v[i] = num(2 + i, (i == 0 || i == 3) ? 1 : 0);
+             if (op == "transform") c->transform(v[0], v[1], v[2], v[3], v[4], v[5]);
+             else c->set_transform(v[0], v[1], v[2], v[3], v[4], v[5]);
+             return JS_UNDEFINED;
+         }
+         if (op == "getTransform") {
+             JSValue a = JS_NewArray(ctx);
+             for (uint32_t i = 0; i < 6; i++) JS_SetPropertyUint32(ctx, a, i, JS_NewFloat64(ctx, st.m[i]));
+             return a;
+         }
+         if (op == "beginPath") { c->begin_path(); return JS_UNDEFINED; }
+         if (op == "moveTo") { c->move_to(num(2), num(3)); return JS_UNDEFINED; }
+         if (op == "lineTo") { c->line_to(num(2), num(3)); return JS_UNDEFINED; }
+         if (op == "quadraticCurveTo") { c->quadratic_to(num(2), num(3), num(4), num(5)); return JS_UNDEFINED; }
+         if (op == "bezierCurveTo") {
+             c->bezier_to(num(2), num(3), num(4), num(5), num(6), num(7));
+             return JS_UNDEFINED;
+         }
+         if (op == "arc") { c->arc(num(2), num(3), num(4), num(5), num(6), flag(7)); return JS_UNDEFINED; }
+         if (op == "arcTo") { c->arc_to(num(2), num(3), num(4), num(5), num(6)); return JS_UNDEFINED; }
+         if (op == "ellipse") {
+             c->ellipse(num(2), num(3), num(4), num(5), num(6), num(7), num(8), flag(9));
+             return JS_UNDEFINED;
+         }
+         if (op == "rect") { c->rect(num(2), num(3), num(4), num(5)); return JS_UNDEFINED; }
+         if (op == "roundRect") { c->round_rect(num(2), num(3), num(4), num(5), num(6)); return JS_UNDEFINED; }
+         if (op == "closePath") { c->close_path(); return JS_UNDEFINED; }
+         if (op == "fill") { c->fill(flag(2)); return drew(); }
+         if (op == "stroke") { c->stroke(); return drew(); }
+         if (op == "clip") { c->clip(flag(2)); return JS_UNDEFINED; }
+         if (op == "isPointInPath") return JS_NewBool(ctx, c->is_point_in_path(num(2), num(3), flag(4)));
+         if (op == "fillRect") { c->fill_rect(num(2), num(3), num(4), num(5)); return drew(); }
+         if (op == "strokeRect") { c->stroke_rect(num(2), num(3), num(4), num(5)); return drew(); }
+         if (op == "clearRect") { c->clear_rect(num(2), num(3), num(4), num(5)); return drew(); }
+         if (op == "fillStyle" || op == "strokeStyle" || op == "shadowColor") {
+             uint32_t argb = 0;
+             if (!canvas::parse_color(arg(ctx, argc, argv, 2), argb)) return JS_FALSE;
+             if (op == "shadowColor") {
+                 st.shadow_color = argb;
+             } else {
+                 CanvasPaint& p = op == "fillStyle" ? st.fill : st.stroke;
+                 p.color = argb;
+                 p.gradient.reset();
+             }
+             return JS_TRUE;
+         }
+         if (op == "fillGradient" || op == "strokeGradient") {
+             JSValueConst list = argc > 2 ? argv[2] : JS_UNDEFINED;
+             int64_t n = 0;
+             if (!JS_IsArray(list) || JS_GetLength(ctx, list, &n) < 0 || n < 7) return JS_FALSE;
+             auto at = [&](int64_t i) {
+                 JSValue v = JS_GetPropertyInt64(ctx, list, i);
+                 double d = 0;
+                 JS_ToFloat64(ctx, &d, v);
+                 JS_FreeValue(ctx, v);
+                 return d;
+             };
+             auto g = std::make_shared<CanvasGradient>();
+             g->radial = at(0) != 0;
+             g->x0 = at(1);
+             g->y0 = at(2);
+             g->r0 = at(3);
+             g->x1 = at(4);
+             g->y1 = at(5);
+             g->r1 = at(6);
+             for (int64_t i = 7; i + 1 < n; i += 2) {
+                 JSValue color = JS_GetPropertyInt64(ctx, list, i + 1);
+                 uint32_t argb = 0;
+                 bool ok = canvas::parse_color(to_std(ctx, color), argb);
+                 JS_FreeValue(ctx, color);
+                 if (ok) g->stops.emplace_back(std::max(0.0, std::min(1.0, at(i))), argb);
+             }
+             std::stable_sort(g->stops.begin(), g->stops.end(),
+                              [](const std::pair<double, uint32_t>& a, const std::pair<double, uint32_t>& b) {
+                                  return a.first < b.first;
+                              });
+             CanvasPaint& p = op == "fillGradient" ? st.fill : st.stroke;
+             p.gradient = g;
+             return JS_TRUE;
+         }
+         if (op == "lineWidth") { double v = num(2, -1); if (v > 0) st.line_width = v; return JS_UNDEFINED; }
+         if (op == "miterLimit") { double v = num(2, -1); if (v > 0) st.miter_limit = v; return JS_UNDEFINED; }
+         if (op == "globalAlpha") { double v = num(2, -1); if (v >= 0 && v <= 1) st.alpha = v; return JS_UNDEFINED; }
+         if (op == "lineDashOffset") { st.dash_offset = num(2); return JS_UNDEFINED; }
+         if (op == "shadowBlur") { st.shadow_blur = std::max(0.0, num(2)); return JS_UNDEFINED; }
+         if (op == "shadowOffsetX") { st.shadow_x = num(2); return JS_UNDEFINED; }
+         if (op == "shadowOffsetY") { st.shadow_y = num(2); return JS_UNDEFINED; }
+         if (op == "smoothing") { st.smoothing = flag(2); return JS_UNDEFINED; }
+         if (op == "lineDash") {
+             st.dash.clear();
+             JSValueConst list = argc > 2 ? argv[2] : JS_UNDEFINED;
+             int64_t n = 0;
+             if (JS_IsArray(list) && JS_GetLength(ctx, list, &n) >= 0) {
+                 for (int64_t i = 0; i < n && i < 64; i++) {
+                     JSValue v = JS_GetPropertyInt64(ctx, list, i);
+                     double d = 0;
+                     JS_ToFloat64(ctx, &d, v);
+                     JS_FreeValue(ctx, v);
+                     if (!std::isfinite(d) || d < 0) {
+                         st.dash.clear();
+                         return JS_UNDEFINED;
+                     }
+                     st.dash.push_back(d);
+                 }
+                 if (st.dash.size() % 2) st.dash.insert(st.dash.end(), st.dash.begin(), st.dash.end());
+             }
+             return JS_UNDEFINED;
+         }
+         if (op == "lineCap" || op == "lineJoin" || op == "composite" || op == "textAlign" || op == "textBaseline") {
+             static const std::vector<std::string> caps = {"butt", "round", "square"};
+             static const std::vector<std::string> joins = {"miter", "round", "bevel"};
+             static const std::vector<std::string> composites = {
+                 "source-over", "destination-out", "copy", "lighter", "destination-over", "source-atop",
+                 "destination-in", "source-in", "xor"};
+             static const std::vector<std::string> aligns = {"start", "end", "left", "right", "center"};
+             static const std::vector<std::string> baselines = {"alphabetic", "top", "hanging", "middle",
+                                                                "ideographic", "bottom"};
+             const std::vector<std::string>& names = op == "lineCap" ? caps : op == "lineJoin" ? joins
+                                                     : op == "composite" ? composites
+                                                     : op == "textAlign" ? aligns : baselines;
+             std::string v = arg(ctx, argc, argv, 2);
+             auto it = std::find(names.begin(), names.end(), v);
+             if (it == names.end()) return JS_FALSE;
+             int index = (int)(it - names.begin());
+             if (op == "lineCap") st.line_cap = index;
+             if (op == "lineJoin") st.line_join = index;
+             if (op == "composite") st.composite = index;
+             if (op == "textAlign") st.text_align = index;
+             if (op == "textBaseline") st.text_baseline = index;
+             return JS_TRUE;
+         }
+         if (op == "font") {
+             FontKey key;
+             if (!canvas::parse_font(arg(ctx, argc, argv, 2), key)) return JS_FALSE;
+             st.font = key;
+             return JS_TRUE;
+         }
+         const canvas::TextBackend& text = canvas::text_backend();
+         if (op == "measureText") {
+             std::string s = arg(ctx, argc, argv, 2);
+             JSValue a = JS_NewArray(ctx);
+             JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, text.measure ? text.measure(s, st.font) : 0));
+             JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, text.ascent ? text.ascent(st.font) : st.font.px));
+             JS_SetPropertyUint32(ctx, a, 2, JS_NewInt32(ctx, text.descent ? text.descent(st.font) : st.font.px / 4));
+             return a;
+         }
+         if (op == "fillText" || op == "strokeText") {
+             std::string s = arg(ctx, argc, argv, 2);
+             if (s.empty() || !text.render) return JS_UNDEFINED;
+             for (char& ch : s) {
+                 if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+             }
+             SDL_Surface* glyphs = text.render(s, st.font);
+             if (!glyphs) return JS_UNDEFINED;
+             double w = glyphs->w;
+             int ascent = text.ascent ? text.ascent(st.font) : st.font.px;
+             int descent = text.descent ? text.descent(st.font) : st.font.px / 4;
+             double x = num(3), y = num(4);
+             double max_w = argc > 5 && !JS_IsUndefined(argv[5]) ? num(5, -1) : -1;
+             double sx = max_w > 0 && w > max_w ? max_w / w : 1;
+             double shown = w * sx;
+             if (st.text_align == 1 || st.text_align == 3) x -= shown;
+             else if (st.text_align == 4) x -= shown / 2;
+             double top = y - ascent;
+             if (st.text_baseline == 1) top = y;
+             else if (st.text_baseline == 2) top = y - ascent * 0.2;
+             else if (st.text_baseline == 3) top = y - (ascent + descent) / 2.0;
+             else if (st.text_baseline == 4 || st.text_baseline == 5) top = y - ascent - descent;
+             if (sx != 1) {
+                 c->save();
+                 c->transform(sx, 0, 0, 1, x * (1 - sx), 0);
+             }
+             c->draw_text_mask(glyphs, x, top, op == "strokeText");
+             if (sx != 1) c->restore();
+             SDL_FreeSurface(glyphs);
+             return drew();
+         }
+         if (op == "drawImage") {
+             Node* source = argc > 2 ? state_of(ctx)->unwrap(argv[2]) : nullptr;
+             if (!source) return JS_UNDEFINED;
+             std::vector<uint32_t> copy;
+             const uint32_t* px = nullptr;
+             int w = 0, h = 0;
+             if (CanvasSurface* other = canvas::get(source, false)) {
+                 copy = other->pixels();
+                 px = copy.data();
+                 w = other->width();
+                 h = other->height();
+             } else if (SDL_Surface* s = canvas::image_for(source)) {
+                 w = s->w;
+                 h = s->h;
+                 copy.resize((size_t)w * h);
+                 SDL_LockSurface(s);
+                 for (int y = 0; y < h; y++) {
+                     std::memcpy(&copy[(size_t)y * w], static_cast<uint8_t*>(s->pixels) + (size_t)y * s->pitch, (size_t)w * 4);
+                 }
+                 SDL_UnlockSurface(s);
+                 px = copy.data();
+             }
+             if (!px) return JS_UNDEFINED;
+             double sx = num(3, 0), sy = num(4, 0), sw = num(5, w), sh = num(6, h);
+             double dx = num(7, 0), dy = num(8, 0), dw = num(9, sw), dh = num(10, sh);
+             c->draw_image(px, w, h, sx, sy, sw, sh, dx, dy, dw, dh);
+             return drew();
+         }
+         if (op == "getImageData") {
+             int x = (int)std::floor(num(2)), y = (int)std::floor(num(3));
+             int w = (int)num(4), h = (int)num(5);
+             std::string bytes = c->get_image_data(x, y, w, h);
+             return JS_NewArrayBufferCopy(ctx, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+         }
+         if (op == "putImageData") {
+             size_t size = 0;
+             uint8_t* data = argc > 2 ? JS_GetUint8Array(ctx, &size, argv[2]) : nullptr;
+             if (!data) {
+                 JS_FreeValue(ctx, JS_GetException(ctx));
+                 data = argc > 2 ? JS_GetArrayBuffer(ctx, &size, argv[2]) : nullptr;
+                 if (!data) {
+                     JS_FreeValue(ctx, JS_GetException(ctx));
+                     return JS_UNDEFINED;
+                 }
+             }
+             int w = (int)num(3), h = (int)num(4);
+             c->put_image_data(std::string(reinterpret_cast<const char*>(data), size), w, h, (int)num(5), (int)num(6),
+                               (int)num(7, 0), (int)num(8, 0), (int)num(9, w), (int)num(10, h));
+             return drew();
+         }
+         if (op == "toDataURL") {
+             std::string png = canvas::encode_png(*c);
+             static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+             std::string out = "data:image/png;base64,";
+             for (size_t i = 0; i < png.size(); i += 3) {
+                 uint32_t n = (uint32_t)(uint8_t)png[i] << 16;
+                 if (i + 1 < png.size()) n |= (uint32_t)(uint8_t)png[i + 1] << 8;
+                 if (i + 2 < png.size()) n |= (uint8_t)png[i + 2];
+                 out += abc[(n >> 18) & 63];
+                 out += abc[(n >> 12) & 63];
+                 out += i + 1 < png.size() ? abc[(n >> 6) & 63] : '=';
+                 out += i + 2 < png.size() ? abc[n & 63] : '=';
+             }
+             return str(ctx, out);
+         }
+         return JS_UNDEFINED;
+     }},
     {"layout_gen", 0, API_FN {
          JsState* S = state_of(ctx);
          return JS_NewInt32(ctx, S->layout ? S->layout->layout_generation_id() : 0);
@@ -1091,6 +1471,11 @@ int interrupt_handler(JSRuntime*, void* opaque) {
 
 JsState::~JsState() {
     for (auto& job : http_jobs) job->progress.cancel = true;
+    for (auto& w : workers) {
+        w->stop = true;
+        w->wake.notify_one();
+    }
+    workers.clear();
     http_jobs.clear();
     for (auto& w : worlds) {
         for (auto& kv : w->wrappers) JS_FreeValue(w->ctx, kv.second);
@@ -1231,6 +1616,7 @@ World* JsState::create_world(const std::string& extension, const std::string& ro
     JS_SetPropertyStr(ctx, global, "document", doc_object);
     JS_FreeValue(ctx, global);
 
+    if (!evaluate(w, kWorkerCodec, "vasco-codec.js")) return nullptr;
     if (!evaluate(w, kVascoPrelude, "vasco-prelude.js")) return nullptr;
     if (!extension.empty() && !evaluate(w, kExtensionPrelude, "vasco-extension.js")) return nullptr;
     if (phase != "loading") {
@@ -1274,7 +1660,9 @@ bool JsState::connected(const Node* node) const {
     return false;
 }
 
-void JsState::touch(const Node* node, bool subtree) {
+// Notes a change to a connected node. Its parent's subtree is what may style differently:
+// that covers sibling selectors (+, ~, :nth-child) and the node's own descendants.
+void JsState::touch(const Node* node, bool subtree, bool restyle) {
     if (!connected(node)) return;
     dirty = true;
     for (const Node* n = node; n; n = n->parent) {
@@ -1284,6 +1672,14 @@ void JsState::touch(const Node* node, bool subtree) {
         }
     }
     if (subtree && has_style_node(node)) sheets_dirty = true;
+    if (!restyle || restyle_overflow) return;
+    const Node* root = node->parent ? node->parent : node;
+    if (std::find(restyle_roots.begin(), restyle_roots.end(), root) != restyle_roots.end()) return;
+    restyle_roots.push_back(root);
+    if (restyle_roots.size() > 64) {
+        restyle_overflow = true;
+        restyle_roots.clear();
+    }
 }
 
 Node* JsState::adopt(std::unique_ptr<Node> node) {
@@ -1738,6 +2134,7 @@ void JsState::report_exception() {
         where = " [" + (ext ? ext->name : world->extension) + ", " + world->role + "]";
     }
     std::printf("js error%s: %s\n", where.c_str(), message.c_str());
+    if (console) console("error", "Uncaught " + message + where);
 }
 
 JsEngine::JsEngine() = default;
@@ -1754,6 +2151,11 @@ void JsEngine::set_animator(Animator* animator) {
 void JsEngine::set_media(MediaManager* media) {
     media_ = media;
     if (state_) state_->media = media;
+}
+
+void JsEngine::set_console(std::function<void(const std::string& level, const std::string& text)> sink) {
+    console_ = std::move(sink);
+    if (state_) state_->console = console_;
 }
 
 void JsEngine::set_layout(LayoutBridge* layout) {
@@ -1778,6 +2180,7 @@ void JsEngine::start(Node* document, const Url& url, int viewport_width, int vie
     state->animator = animator_;
     state->media = media_;
     state->layout = layout_;
+    state->console = console_;
     if (!state->init(document, url, viewport_width, viewport_height, main_extension, main_role)) {
         std::printf("js: the JavaScript engine could not start\n");
         return;
@@ -1887,6 +2290,15 @@ bool JsEngine::take_navigation(Url& target) {
     state_->has_navigation = false;
     target = state_->navigation;
     return true;
+}
+
+bool JsEngine::take_restyle_roots(std::vector<const Node*>& roots) {
+    roots.clear();
+    if (!state_) return false;
+    bool partial = !state_->restyle_overflow;
+    roots.swap(state_->restyle_roots);
+    state_->restyle_overflow = false;
+    return partial;
 }
 
 bool JsEngine::take_dirty(bool& stylesheets_changed) {

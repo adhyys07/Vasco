@@ -6,32 +6,32 @@
 
 namespace {
 
-constexpr uint32_t kToolbarBg = 0xF0F0F0;
-constexpr uint32_t kSeparator = 0xC8C8C8;
-constexpr uint32_t kFieldBg = 0xFFFFFF;
-constexpr uint32_t kFieldBorder = 0xB4B4B4;
-constexpr uint32_t kFieldFocusBorder = 0x4A90D9;
-constexpr uint32_t kButtonHoverBg = 0xE0E0E0;
-constexpr uint32_t kButtonPressedBg = 0xD4D4D4;
-constexpr uint32_t kTextColor = 0x1A1A1A;
-constexpr uint32_t kDisabledColor = 0xA8A8A8;
-constexpr uint32_t kPlaceholderColor = 0x8A8A8A;
-constexpr uint32_t kSelectionBg = 0xB3D7FF;
-constexpr uint32_t kShortcutColor = 0x6A6A6A;
-constexpr uint32_t kMenuBg = 0xFFFFFF;
-constexpr uint32_t kMenuShadow = 0xCFCFCF;
-constexpr uint32_t kMenuHoverBg = 0xEDEDED;
-constexpr uint32_t kMenuRule = 0xE0E0E0;
-constexpr uint32_t kZoomButtonBg = 0xF0F0F0;
-constexpr uint32_t kBadgeBg = 0xE8F0FE;
-constexpr uint32_t kBadgeHoverBg = 0xD2E3FC;
-constexpr uint32_t kBadgeText = 0x1A4F9C;
-constexpr uint32_t kBookmarkOn = 0xD93025;
-constexpr uint32_t kBookmarkOff = 0xB0B0B0;
-constexpr uint32_t kTabStripBg = 0xDEE1E6;
-constexpr uint32_t kTabHoverBg = 0xEBEDF0;
-constexpr uint32_t kTabTextColor = 0x45474A;
-constexpr uint32_t kSuggestUrl = 0x1A73E8;
+uint32_t kToolbarBg = 0xF0F0F0;
+uint32_t kSeparator = 0xC8C8C8;
+uint32_t kFieldBg = 0xFFFFFF;
+uint32_t kFieldBorder = 0xB4B4B4;
+uint32_t kFieldFocusBorder = 0x4A90D9;
+uint32_t kButtonHoverBg = 0xE0E0E0;
+uint32_t kButtonPressedBg = 0xD4D4D4;
+uint32_t kTextColor = 0x1A1A1A;
+uint32_t kDisabledColor = 0xA8A8A8;
+uint32_t kPlaceholderColor = 0x8A8A8A;
+uint32_t kSelectionBg = 0xB3D7FF;
+uint32_t kShortcutColor = 0x6A6A6A;
+uint32_t kMenuBg = 0xFFFFFF;
+uint32_t kMenuShadow = 0xCFCFCF;
+uint32_t kMenuHoverBg = 0xEDEDED;
+uint32_t kMenuRule = 0xE0E0E0;
+uint32_t kZoomButtonBg = 0xF0F0F0;
+uint32_t kBadgeBg = 0xE8F0FE;
+uint32_t kBadgeHoverBg = 0xD2E3FC;
+uint32_t kBadgeText = 0x1A4F9C;
+uint32_t kBookmarkOn = 0xD93025;
+uint32_t kBookmarkOff = 0xB0B0B0;
+uint32_t kTabStripBg = 0xDEE1E6;
+uint32_t kTabHoverBg = 0xEBEDF0;
+uint32_t kTabTextColor = 0x45474A;
+uint32_t kSuggestUrl = 0x1A73E8;
 constexpr uint32_t kIncognitoStripBg = 0x35363A;
 constexpr uint32_t kIncognitoTabHover = 0x4A4B50;
 constexpr uint32_t kIncognitoTabText = 0xE8EAED;
@@ -180,6 +180,36 @@ std::string visible_slice(const std::string& text, size_t caret, int max_width,
 }
 
 }  // namespace
+
+// The toolbar, tabs and menu in light or dark colors.
+void set_chrome_dark(bool dark) {
+    kToolbarBg = dark ? 0x35363A : 0xF0F0F0;
+    kSeparator = dark ? 0x4A4B50 : 0xC8C8C8;
+    kFieldBg = dark ? 0x202124 : 0xFFFFFF;
+    kFieldBorder = dark ? 0x5F6368 : 0xB4B4B4;
+    kFieldFocusBorder = dark ? 0x8AB4F8 : 0x4A90D9;
+    kButtonHoverBg = dark ? 0x4A4B50 : 0xE0E0E0;
+    kButtonPressedBg = dark ? 0x5F6368 : 0xD4D4D4;
+    kTextColor = dark ? 0xE8EAED : 0x1A1A1A;
+    kDisabledColor = dark ? 0x7A7C80 : 0xA8A8A8;
+    kPlaceholderColor = dark ? 0x9AA0A6 : 0x8A8A8A;
+    kSelectionBg = dark ? 0x3C5A85 : 0xB3D7FF;
+    kShortcutColor = dark ? 0x9AA0A6 : 0x6A6A6A;
+    kMenuBg = dark ? 0x292A2D : 0xFFFFFF;
+    kMenuShadow = dark ? 0x101114 : 0xCFCFCF;
+    kMenuHoverBg = dark ? 0x3C3D41 : 0xEDEDED;
+    kMenuRule = dark ? 0x4A4B50 : 0xE0E0E0;
+    kZoomButtonBg = dark ? 0x35363A : 0xF0F0F0;
+    kBadgeBg = dark ? 0x394457 : 0xE8F0FE;
+    kBadgeHoverBg = dark ? 0x445168 : 0xD2E3FC;
+    kBadgeText = dark ? 0x8AB4F8 : 0x1A4F9C;
+    kBookmarkOn = dark ? 0xF28B82 : 0xD93025;
+    kBookmarkOff = dark ? 0x7A7C80 : 0xB0B0B0;
+    kTabStripBg = dark ? 0x202124 : 0xDEE1E6;
+    kTabHoverBg = dark ? 0x2D2E31 : 0xEBEDF0;
+    kTabTextColor = dark ? 0xBDC1C6 : 0x45474A;
+    kSuggestUrl = dark ? 0x8AB4F8 : 0x1A73E8;
+}
 
 void Chrome::set_url(const std::string& url) {
     url_ = url;

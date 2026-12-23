@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -364,6 +365,46 @@ int ImageStore::request_svg(const std::string& markup) {
     return add("svg:" + markup, kSvg, Url{}, markup);
 }
 
+int ImageStore::put_pixels(const std::string& key, const uint32_t* argb, int width, int height) {
+    int id;
+    auto found = by_key_.find(key);
+    if (found != by_key_.end()) {
+        id = found->second;
+    } else {
+        if (entries_.size() >= kMaxImagesPerPage) return -1;
+        id = (int)entries_.size();
+        Entry e;
+        e.key = key;
+        entries_.push_back(std::move(e));
+        by_key_[key] = id;
+    }
+    Entry& e = entries_[(size_t)id];
+    free_entry(e);
+    int w = std::max(1, width), h = std::max(1, height);
+    SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!s) return id;
+    for (int y = 0; y < h; y++) {
+        uint32_t* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(s->pixels) + (size_t)y * s->pitch);
+        if (argb && y < height && width > 0) {
+            std::memcpy(row, argb + (size_t)y * width, (size_t)width * 4);
+        } else {
+            std::memset(row, 0, (size_t)w * 4);
+        }
+    }
+    SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_BLEND);
+    e.frames.push_back(s);
+    e.keys.push_back(next_key_++);
+    e.delays.assign(1, 0);
+    e.total_ms = 0;
+    e.ready = true;
+    e.failed = false;
+    e.width = std::max(0, width);
+    e.height = std::max(0, height);
+    e.shown = 0;
+    version_++;
+    return id;
+}
+
 ImageStore::Info ImageStore::info(int id) const {
     Info out;
     if (id < 0 || id >= (int)entries_.size()) {
@@ -388,6 +429,7 @@ bool ImageStore::collect() {
         done.swap(shared_->done);
         generation = shared_->generation;
     }
+    if (!done.empty()) version_++;
     bool any = false;
     for (Decoded& d : done) {
         if (d.generation != generation || d.id < 0 || d.id >= (int)entries_.size()) {
@@ -526,6 +568,7 @@ bool ImageStore::frames_advanced() {
             changed = true;
         }
     }
+    if (changed) version_++;
     return changed;
 }
 
@@ -551,6 +594,7 @@ void ImageStore::clear() {
     for (Entry& e : entries_) free_entry(e);
     entries_.clear();
     by_key_.clear();
+    version_++;
     finished_.clear();
 }
 

@@ -18,6 +18,7 @@ add_executable(minibrowser
   src/net/profile.cpp
   src/net/adblock.cpp
   src/net/storage.cpp
+  src/net/passwords.cpp
 
   src/dom/dom.cpp
   src/dom/html.cpp
@@ -36,9 +37,13 @@ add_executable(minibrowser
   src/ui/images.cpp
   src/ui/findbar.cpp
   src/ui/settings.cpp
+  src/ui/crash.cpp
+  src/ui/canvas.cpp
+  src/ui/pip.cpp
 
   src/js/js.cpp
   src/js/prelude.cpp
+  src/js/worker.cpp
 
   src/ext/json.cpp
   src/ext/package.cpp
@@ -170,3 +175,44 @@ target_link_libraries(minibrowser PRIVATE ${FFMPEG_LIBRARIES})
 # Image downloads run on worker threads.
 find_package(Threads REQUIRED)
 target_link_libraries(minibrowser PRIVATE Threads::Threads)
+
+# Tests: `ctest` in the build folder runs the unit tests and an offline smoke test.
+option(VASCO_BUILD_TESTS "Build the unit tests" ON)
+if(VASCO_BUILD_TESTS)
+  enable_testing()
+  add_executable(vasco_tests
+    tests/vasco_tests.cpp
+    src/net/url.cpp
+    src/net/decode.cpp
+    src/dom/dom.cpp
+    src/dom/html.cpp
+    src/dom/forms.cpp
+    src/layout/style.cpp
+    src/css/parser.cpp
+    src/css/cascade.cpp
+    src/css/fonts.cpp
+    src/net/passwords.cpp
+  )
+  target_include_directories(vasco_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(vasco_tests PRIVATE ZLIB::ZLIB)
+  if(BROTLIPC_FOUND)
+    target_include_directories(vasco_tests PRIVATE ${BROTLIPC_INCLUDE_DIRS})
+    target_link_directories(vasco_tests PRIVATE ${BROTLIPC_LIBRARY_DIRS})
+    target_link_libraries(vasco_tests PRIVATE ${BROTLIPC_LIBRARIES})
+  else()
+    target_include_directories(vasco_tests PRIVATE ${BROTLI_INCLUDE_DIR})
+    target_link_libraries(vasco_tests PRIVATE ${BROTLIDEC_LIBRARY})
+  endif()
+  add_test(NAME unit COMMAND vasco_tests)
+  set_tests_properties(unit PROPERTIES ENVIRONMENT "VASCO_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}")
+  if(WIN32)
+    target_link_libraries(vasco_tests PRIVATE crypt32)
+  endif()
+  foreach(page about settings history)
+    add_test(NAME smoke_${page}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:minibrowser> -DOUT=${CMAKE_CURRENT_BINARY_DIR}/smoke_${page}.png
+                     -DPAGE=about:${page} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.cmake)
+    set_tests_properties(smoke_${page} PROPERTIES
+                         ENVIRONMENT "APPDATA=${CMAKE_CURRENT_BINARY_DIR}/test-profile;HOME=${CMAKE_CURRENT_BINARY_DIR}/test-profile")
+  endforeach()
+endif()

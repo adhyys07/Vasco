@@ -372,8 +372,8 @@ void apply_effects(const ComputedStyle& s, int bx, int by, int bw, int bh, std::
     double rad = angle * 3.14159265358979323846 / 180.0;
     double cosa = std::cos(rad);
     double sina = std::sin(rad);
-    double tx = t.translate_x.resolve(bw) + u.translate_x.resolve(bw);
-    double ty = t.translate_y.resolve(bh) + u.translate_y.resolve(bh);
+    double tx = t.translate_x.resolve(bw) + u.translate_x.resolve(bw) + t.translate_x_of_h * bh / 100.0;
+    double ty = t.translate_y.resolve(bh) + u.translate_y.resolve(bh) + t.translate_y_of_w * bw / 100.0;
 
     for (size_t i = r0; i < rects.size(); i++) {
         RectCmd& r = rects[i];
@@ -585,11 +585,52 @@ private:
         return it == styles_.end() ? nullptr : &it->second;
     }
 
+    static const Node* shadow_root_of(const Node* node) {
+        if (node->children.empty()) return nullptr;
+        const Node* first = node->children[0].get();
+        return first->type == NodeType::Element && first->tag == "vasco-shadow-root" ? first : nullptr;
+    }
+
+    static const Node* slot_host(const Node* slot) {
+        for (const Node* p = slot->parent; p; p = p->parent) {
+            if (p->type == NodeType::Element && p->tag == "vasco-shadow-root") return p->parent;
+        }
+        return nullptr;
+    }
+
+    template <typename F>
+    bool each_assigned(const Node* slot, F&& f) const {
+        const Node* host = slot_host(slot);
+        if (!host) return false;
+        const std::string& name = slot->attr("name");
+        bool any = false;
+        for (const auto& c : host->children) {
+            const Node* n = c.get();
+            if (n->type == NodeType::Element && n->tag == "vasco-shadow-root") continue;
+            bool named = n->type == NodeType::Element && !n->attr("slot").empty();
+            bool match = name.empty() ? !named : named && n->attr("slot") == name;
+            if (!match) continue;
+            if (!any && n->type == NodeType::Text) {
+                bool blank = true;
+                for (char ch : n->text) blank = blank && is_space(ch);
+                if (blank) continue;
+            }
+            any = true;
+            f(n);
+        }
+        return any;
+    }
+
     template <typename F>
     void each_child(const Node* node, F&& f) const {
         const ComputedStyle* s = style_of(node);
         if (s && s->before_node) f(s->before_node.get());
-        for (const auto& c : node->children) f(c.get());
+        const Node* shadow = node->type == NodeType::Element ? shadow_root_of(node) : nullptr;
+        if (shadow) {
+            f(shadow);
+        } else if (node->type != NodeType::Element || node->tag != "slot" || !each_assigned(node, f)) {
+            for (const auto& c : node->children) f(c.get());
+        }
         if (s && s->after_node) f(s->after_node.get());
     }
 
@@ -650,7 +691,7 @@ private:
             if (s.visible) layout_control(node, s, parent);
             return;
         }
-        if (tag == "img" || tag == "svg" || tag == "video" || tag == "audio") {
+        if (tag == "img" || tag == "svg" || tag == "video" || tag == "audio" || tag == "canvas" || tag == "iframe") {
             if (tag != "svg" && !positioned_child_ && depth_ < kMaxNesting &&
                 (s.position == Position::Absolute || s.position == Position::Fixed)) {
                 layout_positioned_replaced(node, s, parent);
@@ -1000,7 +1041,7 @@ private:
             item.node = c;
             item.style = cs;
             item.boxed = !is_control(c->tag) && c->tag != "img" && c->tag != "svg" && c->tag != "video" &&
-                         c->tag != "audio";
+                         c->tag != "audio" && c->tag != "canvas" && c->tag != "iframe";
             items.push_back(std::move(item));
         });
         std::stable_sort(items.begin(), items.end(), [](const FlexItem& a, const FlexItem& b) {
@@ -1948,7 +1989,7 @@ private:
             } else if (has_view_box) {
                 w = (int)std::lround(vb_w);
                 h = (int)std::lround(vb_h);
-            } else if (svg || video) {
+            } else if (svg || video || node->tag == "canvas") {
                 w = 300;
                 h = 150;
             }
@@ -2230,7 +2271,7 @@ private:
         for (const auto& child : node->children) {
             const Node* c = child.get();
             if (c->type != NodeType::Element) continue;
-            if (c->tag == "img" || c->tag == "svg" || c->tag == "video" || has_graphic(c)) return true;
+            if (c->tag == "img" || c->tag == "svg" || c->tag == "video" || c->tag == "canvas" || has_graphic(c)) return true;
         }
         return false;
     }

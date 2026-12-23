@@ -322,7 +322,8 @@ bool same_shadows(const std::shared_ptr<const std::vector<BoxShadow>>& a,
 
 bool same_transform(const Transform& x, const Transform& y) {
     return same_length(x.translate_x, y.translate_x) && same_length(x.translate_y, y.translate_y) &&
-           x.scale_x == y.scale_x && x.scale_y == y.scale_y && x.rotate_deg == y.rotate_deg;
+           x.scale_x == y.scale_x && x.scale_y == y.scale_y && x.rotate_deg == y.rotate_deg &&
+           x.translate_x_of_h == y.translate_x_of_h && x.translate_y_of_w == y.translate_y_of_w;
 }
 
 bool field_equal(const ComputedStyle& a, const ComputedStyle& b, int f) {
@@ -453,6 +454,8 @@ void lerp_field(const ComputedStyle& from, const ComputedStyle& to, double t, in
             r.scale_x = mix(a.scale_x, b.scale_x, t);
             r.scale_y = mix(a.scale_y, b.scale_y, t);
             r.rotate_deg = mix(a.rotate_deg, b.rotate_deg, t);
+            r.translate_x_of_h = mix(a.translate_x_of_h, b.translate_x_of_h, t);
+            r.translate_y_of_w = mix(a.translate_y_of_w, b.translate_y_of_w, t);
             out.transform = r;
             return;
         }

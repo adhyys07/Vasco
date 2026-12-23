@@ -461,6 +461,123 @@ int interrupted(void* opaque) {
     return static_cast<Player*>(opaque)->progress.cancel.load() ? 1 : 0;
 }
 
+// A whole resource held in memory, for the playlists, keys and segments an HLS stream opens.
+struct MemoryFile {
+    std::string data;
+    long long pos = 0;
+
+    static int read(void* opaque, uint8_t* buf, int n) {
+        MemoryFile* f = static_cast<MemoryFile*>(opaque);
+        if (f->pos >= (long long)f->data.size()) return AVERROR_EOF;
+        int count = (int)std::min<long long>(n, (long long)f->data.size() - f->pos);
+        std::memcpy(buf, f->data.data() + f->pos, (size_t)count);
+        f->pos += count;
+        return count;
+    }
+
+    static int64_t seek(void* opaque, int64_t offset, int whence) {
+        MemoryFile* f = static_cast<MemoryFile*>(opaque);
+        long long size = (long long)f->data.size();
+        whence &= ~AVSEEK_FORCE;
+        if (whence == AVSEEK_SIZE) return size;
+        long long target = -1;
+        if (whence == SEEK_SET) target = offset;
+        else if (whence == SEEK_CUR) target = f->pos + offset;
+        else if (whence == SEEK_END) target = size + offset;
+        if (target < 0) return AVERROR(EINVAL);
+        f->pos = target;
+        return target;
+    }
+};
+
+// Lets FFmpeg's HLS demuxer read its variant playlists, keys and segments through Vasco's own
+// HTTP stack (cookies, proxy, blocking), and refuses anything that is not http or https.
+struct NestedIo {
+    Player* p = nullptr;
+    std::map<AVIOContext*, std::unique_ptr<MemoryFile>> open;
+
+    static void free_context(AVIOContext* pb) {
+        av_freep(&pb->buffer);
+        avio_context_free(&pb);
+    }
+
+    ~NestedIo() {
+        for (auto& kv : open) free_context(kv.first);
+    }
+
+    static int io_open(AVFormatContext* s, AVIOContext** pb, const char* url, int flags, AVDictionary** options) {
+        NestedIo* io = static_cast<NestedIo*>(s->opaque);
+        *pb = nullptr;
+        if (!io || (flags & AVIO_FLAG_WRITE)) return AVERROR(EPERM);
+        Url target;
+        std::string err;
+        if (!parse_url(url, target, err) || (target.scheme != "http" && target.scheme != "https")) {
+            std::printf("media: refused to open %s\n", url);
+            return AVERROR(EPERM);
+        }
+        long long first = 0;
+        long long last = -1;
+        if (options && *options) {
+            AVDictionaryEntry* offset = av_dict_get(*options, "offset", nullptr, 0);
+            AVDictionaryEntry* end = av_dict_get(*options, "end_offset", nullptr, 0);
+            if (offset) first = std::max(0LL, std::atoll(offset->value));
+            if (end && std::atoll(end->value) > first) last = std::atoll(end->value) - 1;
+        }
+        HttpResponse response;
+        Url final_url;
+        if (!io->p->fetch(target, io->p->src, first, last, response, final_url, err)) {
+            if (io->p->progress.cancel.load()) return AVERROR_EXIT;
+            std::printf("media: could not fetch %s: %s\n", url, err.c_str());
+            return AVERROR(EIO);
+        }
+        auto file = std::make_unique<MemoryFile>();
+        if (response.status == 206) {
+            file->data = std::move(response.body);
+        } else if (response.status == 200) {
+            if (first > 0 || last >= 0) {
+                if (first >= (long long)response.body.size()) return AVERROR_EOF;
+                size_t count = last >= 0 ? (size_t)(last - first + 1) : std::string::npos;
+                file->data = response.body.substr((size_t)first, count);
+            } else {
+                file->data = std::move(response.body);
+            }
+        } else {
+            std::printf("media: %s answered %d\n", url, response.status);
+            return AVERROR_HTTP_NOT_FOUND;
+        }
+        uint8_t* buffer = static_cast<uint8_t*>(av_malloc(kIoBuffer));
+        if (!buffer) return AVERROR(ENOMEM);
+        AVIOContext* ctx = avio_alloc_context(buffer, kIoBuffer, 0, file.get(), &MemoryFile::read, nullptr,
+                                              &MemoryFile::seek);
+        if (!ctx) {
+            av_free(buffer);
+            return AVERROR(ENOMEM);
+        }
+        io->open[ctx] = std::move(file);
+        *pb = ctx;
+        return 0;
+    }
+
+    static int io_close(AVFormatContext* s, AVIOContext* pb) {
+        NestedIo* io = static_cast<NestedIo*>(s->opaque);
+        if (!pb) return 0;
+        if (io) {
+            auto it = io->open.find(pb);
+            if (it != io->open.end()) {
+                free_context(pb);
+                io->open.erase(it);
+                return 0;
+            }
+        }
+        return 0;
+    }
+};
+
+bool is_playlist_url(const Url& url) {
+    std::string path = lower(url.path.substr(0, url.path.find('?')));
+    return path.size() >= 5 && path.compare(path.size() - 5, 5, ".m3u8") == 0;
+}
+
 struct Decoder {
     AVCodecContext* ctx = nullptr;
     int stream = -1;
@@ -684,6 +801,8 @@ void decode_thread(std::shared_ptr<Player> p) {
     http_set_thread_progress(&p->progress);
     RangeReader reader;
     reader.p = p.get();
+    NestedIo nested;
+    nested.p = p.get();
     AVFormatContext* fmt = avformat_alloc_context();
     uint8_t* iobuf = static_cast<uint8_t*>(av_malloc(kIoBuffer));
     AVIOContext* pb = nullptr;
@@ -707,7 +826,21 @@ void decode_thread(std::shared_ptr<Player> p) {
         fmt->interrupt_callback.callback = &interrupted;
         fmt->interrupt_callback.opaque = p.get();
         std::string name = p->blob ? std::string("blob") : p->src.to_string();
-        if (avformat_open_input(&fmt, name.c_str(), nullptr, nullptr) < 0) {
+        AVDictionary* options = nullptr;
+        if (!p->blob && (p->src.scheme == "http" || p->src.scheme == "https")) {
+            fmt->opaque = &nested;
+            fmt->io_open = &NestedIo::io_open;
+            fmt->io_close2 = &NestedIo::io_close;
+            av_dict_set(&options, "http_persistent", "0", 0);
+            av_dict_set(&options, "http_multiple", "0", 0);
+            av_dict_set(&options, "allowed_extensions", "ALL", 0);
+            av_dict_set(&options, "extension_picky", "0", 0);
+        }
+        const AVInputFormat* forced = nullptr;
+        if (!p->blob && is_playlist_url(p->src)) forced = av_find_input_format("hls");
+        int open_result = avformat_open_input(&fmt, name.c_str(), forced, &options);
+        av_dict_free(&options);
+        if (open_result < 0) {
             fmt = nullptr;
             if (!reader.error.empty()) {
                 error = reader.error;
@@ -730,6 +863,9 @@ void decode_thread(std::shared_ptr<Player> p) {
         if (vi >= 0 && !open_decoder(fmt, vi, video)) close_decoder(video);
         if (ai >= 0 && !open_decoder(fmt, ai, audio)) close_decoder(audio);
         if (audio.ctx && !sink.make_swr(audio.ctx)) close_decoder(audio);
+        for (unsigned i = 0; i < fmt->nb_streams; i++) {
+            if ((int)i != video.stream && (int)i != audio.stream) fmt->streams[i]->discard = AVDISCARD_ALL;
+        }
         if (!video.ctx && !audio.ctx) {
             error = "there is no playable audio or video in this file";
             error_code = 4;
@@ -1286,7 +1422,8 @@ bool media_type_supported(const std::string& raw) {
         "video/mp4",  "video/webm", "video/ogg",   "video/quicktime", "video/x-matroska", "video/mpeg",
         "audio/mp4",  "audio/mpeg", "audio/mp3",   "audio/ogg",       "audio/webm",       "audio/wav",
         "audio/wave", "audio/x-wav", "audio/flac", "audio/x-flac",    "audio/aac",        "audio/x-m4a",
-        "audio/opus", "application/ogg"};
+        "audio/opus", "application/ogg", "application/vnd.apple.mpegurl", "application/x-mpegurl",
+        "audio/mpegurl", "audio/x-mpegurl", "video/mp2t"};
     for (const char* t : types) {
         if (mime == t) return true;
     }
@@ -1486,6 +1623,18 @@ bool MediaManager::control(const Node* node, const Url& base, const std::string&
         else set_rate(id, value);
         return true;
     }
+    if (action == "pip_state") {
+        int id = id_of(node);
+        return id > 0 && id == pip_id_;
+    }
+    if (action == "pip") {
+        int id = id_of(node);
+        if (value == 0) {
+            if (id > 0 && id == pip_id_) exit_pip();
+            return true;
+        }
+        return enter_pip(id);
+    }
     int id = ensure(node, base);
     if (id < 0) return false;
     if (action == "play") play(id);
@@ -1493,6 +1642,32 @@ bool MediaManager::control(const Node* node, const Url& base, const std::string&
     else if (action == "seek") seek(id, value);
     else if (action == "loop") find(id)->loop = value != 0;
     return true;
+}
+
+bool MediaManager::take_pip_changed() {
+    bool changed = pip_changed_;
+    pip_changed_ = false;
+    return changed;
+}
+
+bool MediaManager::enter_pip(int id) {
+    std::shared_ptr<Player> p = find(id);
+    if (!p || p->audio_element || !p->has_video) return false;
+    if (pip_id_ == id) return true;
+    if (pip_id_ > 0) exit_pip();
+    pip_id_ = id;
+    pip_changed_ = true;
+    emit(p, "enterpictureinpicture");
+    return true;
+}
+
+// Leaves picture-in-picture, telling the page if its video is still there.
+void MediaManager::exit_pip() {
+    if (pip_id_ <= 0) return;
+    std::shared_ptr<Player> p = find(pip_id_);
+    pip_id_ = 0;
+    pip_changed_ = true;
+    if (p) emit(p, "leavepictureinpicture");
 }
 
 void MediaManager::play(int id) {
@@ -2072,6 +2247,8 @@ bool MediaManager::mse_supported(const std::string& mime) {
 }
 
 void MediaManager::clear() {
+    if (pip_id_ > 0) pip_changed_ = true;
+    pip_id_ = 0;
     for (auto& entry : players_) stop(entry.second);
     for (auto& entry : buffers_) {
         std::lock_guard<std::mutex> lock(entry.second->ms->m);

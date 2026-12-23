@@ -13,17 +13,17 @@ constexpr int kBarHeight = 38;
 constexpr int kMargin = 12;
 constexpr int kButton = 28;
 
-constexpr uint32_t kBarBg = 0xFFFFFF;
-constexpr uint32_t kBarBorder = 0xB4B4B4;
-constexpr uint32_t kShadow = 0xD0D0D0;
-constexpr uint32_t kFieldBorder = 0xC8C8C8;
-constexpr uint32_t kFieldFocus = 0x4A90D9;
-constexpr uint32_t kNoMatchBg = 0xFDE8E8;
-constexpr uint32_t kText = 0x1A1A1A;
-constexpr uint32_t kMuted = 0x6A6A6A;
-constexpr uint32_t kNoMatchText = 0xD93025;
-constexpr uint32_t kSelection = 0xB3D7FF;
-constexpr uint32_t kButtonBg = 0xF0F0F0;
+uint32_t kBarBg = 0xFFFFFF;
+uint32_t kBarBorder = 0xB4B4B4;
+uint32_t kShadow = 0xD0D0D0;
+uint32_t kFieldBorder = 0xC8C8C8;
+uint32_t kFieldFocus = 0x4A90D9;
+uint32_t kNoMatchBg = 0xFDE8E8;
+uint32_t kText = 0x1A1A1A;
+uint32_t kMuted = 0x6A6A6A;
+uint32_t kNoMatchText = 0xD93025;
+uint32_t kSelection = 0xB3D7FF;
+uint32_t kButtonBg = 0xF0F0F0;
 
 bool inside(const Rect& r, int x, int y) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
@@ -79,6 +79,21 @@ void drop_first_char(std::string& s) {
 }
 
 }  // namespace
+
+// The find bar in light or dark colors.
+void set_findbar_dark(bool dark) {
+    kBarBg = dark ? 0x292A2D : 0xFFFFFF;
+    kBarBorder = dark ? 0x5F6368 : 0xB4B4B4;
+    kShadow = dark ? 0x101114 : 0xD0D0D0;
+    kFieldBorder = dark ? 0x5F6368 : 0xC8C8C8;
+    kFieldFocus = dark ? 0x8AB4F8 : 0x4A90D9;
+    kNoMatchBg = dark ? 0x5C2B29 : 0xFDE8E8;
+    kText = dark ? 0xE8EAED : 0x1A1A1A;
+    kMuted = dark ? 0x9AA0A6 : 0x6A6A6A;
+    kNoMatchText = dark ? 0xF28B82 : 0xD93025;
+    kSelection = dark ? 0x3C5A85 : 0xB3D7FF;
+    kButtonBg = dark ? 0x35363A : 0xF0F0F0;
+}
 
 void FindBar::open() {
     open_ = true;

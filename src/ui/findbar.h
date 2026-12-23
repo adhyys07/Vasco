@@ -5,6 +5,9 @@
 
 enum class FindAction { None, Changed, Next, Previous, Close };
 
+// Switches the find bar between light and dark colors.
+void set_findbar_dark(bool dark);
+
 class FindBar {
 public:
     bool is_open() const { return open_; }

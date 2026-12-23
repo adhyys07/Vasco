@@ -39,6 +39,8 @@ public:
     int request(const Url& url);  
     int request_data_url(const std::string& data_url);
     int request_svg(const std::string& markup);
+    // An image made by the page itself (a <canvas>): replaces the pixels stored under key.
+    int put_pixels(const std::string& key, const uint32_t* argb, int width, int height);
 
     Info info(int id) const;
     bool collect();                    
@@ -47,7 +49,9 @@ public:
     bool wait(int timeout_ms);    
 
      FrameRef frame(int id, int want_width, int want_height);
-    int next_frame_delay() const;  
+    int next_frame_delay() const;
+    // Goes up whenever any image's pixels change, so a cached picture of the page can tell it is stale.
+    uint64_t content_version() const { return version_; }  
     bool frames_advanced();      
 
     void clear();                          
@@ -92,6 +96,7 @@ private:
     std::vector<int> finished_;
     std::vector<uint64_t> evicted_;
     uint64_t next_key_ = 1;
+    uint64_t version_ = 0;
     uint64_t use_tick_ = 0;
     uint32_t event_type_ = 0;
 };

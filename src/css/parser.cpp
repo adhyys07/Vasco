@@ -447,6 +447,13 @@ private:
             spec = 1;
             return true;
         }
+        if (name == "host" || name == "slotted") {
+            out.kind = name == "host" ? PseudoKind::Host : PseudoKind::Slotted;
+            int arg_spec = 0;
+            if (!arg.empty() && !parse_compound_list(arg, out.args, arg_spec)) out.kind = PseudoKind::Never;
+            spec = (name == "host" ? 100 : 1) + arg_spec;
+            return true;
+        }
         if (element || name == "first-line" || name == "first-letter") {
             out.kind = PseudoKind::Never;
             spec = 1;

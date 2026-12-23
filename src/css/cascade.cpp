@@ -18,8 +18,8 @@ aside, figure, figcaption, form, fieldset, legend, details, summary, hgroup, sea
 table, caption, thead, tbody, tfoot, tr, listing, xmp, plaintext, frameset,
 frame { display: block; }
 head, title, script, style, meta, link, base, template, datalist, area, map, param,
-source, track, dialog, col, colgroup, embed, object, iframe, noembed, noframes,
-canvas, rp, noscript, [hidden], input[type="hidden"], audio:not([controls]) { display: none; }
+source, track, dialog, col, colgroup, embed, object, noembed, noframes,
+rp, noscript, [hidden], input[type="hidden"], audio:not([controls]) { display: none; }
 dialog[open] { display: block; }
 li { display: list-item; }
 table { text-align: start; }
@@ -638,6 +638,8 @@ bool parse_media_px(const std::string& raw, double& out) {
     return true;
 }
 
+bool g_prefers_dark = false;
+
 bool media_feature(const std::string& text, int w, int h) {
     std::string f = trim(text);
     size_t colon = f.find(':');
@@ -652,7 +654,7 @@ bool media_feature(const std::string& text, int w, int h) {
         if (name == "max-height") return parse_media_px(value, px) && h <= px;
         if (name == "height") return parse_media_px(value, px) && h == px;
         if (name == "orientation") return value == (h >= w ? "portrait" : "landscape");
-        if (name == "prefers-color-scheme") return value == "light";
+        if (name == "prefers-color-scheme") return value == (g_prefers_dark ? "dark" : "light");
         if (name == "prefers-reduced-motion" || name == "prefers-contrast" ||
             name == "prefers-reduced-transparency" || name == "prefers-reduced-data") {
             return value == "no-preference";
@@ -1449,6 +1451,39 @@ const Node* element_parent(const Node* n) {
     return (p && p->type == NodeType::Element) ? p : nullptr;
 }
 
+// Shadow DOM in the flat tree: a host's light children take their inherited values from the
+// <slot> they are shown in, not from the host.
+const Node* shadow_root_child(const Node* n) {
+    if (n->children.empty()) return nullptr;
+    const Node* first = n->children[0].get();
+    return first->type == NodeType::Element && first->tag == "vasco-shadow-root" ? first : nullptr;
+}
+
+const Node* find_slot(const Node* n, const std::string& name) {
+    for (const auto& c : n->children) {
+        const Node* child = c.get();
+        if (child->type != NodeType::Element || child->tag == "vasco-shadow-root") continue;
+        if (child->tag == "slot" && child->attr("name") == name) return child;
+        if (const Node* found = find_slot(child, name)) return found;
+    }
+    return nullptr;
+}
+
+const Node* assigned_slot(const Node* light) {
+    const Node* host = light->parent;
+    const Node* root = host ? shadow_root_child(host) : nullptr;
+    if (!root || root == light) return nullptr;
+    std::string name = light->type == NodeType::Element ? light->attr("slot") : std::string();
+    return find_slot(root, name);
+}
+
+const Node* slot_host_of(const Node* slot) {
+    for (const Node* p = slot->parent; p; p = p->parent) {
+        if (p->type == NodeType::Element && p->tag == "vasco-shadow-root") return p->parent;
+    }
+    return nullptr;
+}
+
 bool is_form_control(const Node* el) {
     const std::string& t = el->tag;
     return t == "input" || t == "button" || t == "select" || t == "textarea" || t == "option";
@@ -1512,6 +1547,8 @@ bool nth_match(int a, int b, int k) {
 class Matcher {
 public:
     void clear() { cache_.clear(); }
+    // The shadow host whose stylesheet is being matched, for :host and ::slotted().
+    void set_host(const Node* host) { host_ = host; }
 
     const std::vector<std::string>& classes(const Node* el) {
         auto it = cache_.find(el);
@@ -1556,6 +1593,7 @@ public:
 
 private:
     std::unordered_map<const Node*, std::vector<std::string>> cache_;
+    const Node* host_ = nullptr;
 
     bool match_from(const Selector& sel, size_t index, const Node* el) {
         if (!compound(sel.parts[index], el)) return false;
@@ -1569,6 +1607,7 @@ private:
         if (combinator == ' ') {
             for (const Node* p = element_parent(el); p; p = element_parent(p)) {
                 if (match_from(sel, index - 1, p)) return true;
+                if (p == host_) break;
             }
             return false;
         }
@@ -1668,6 +1707,18 @@ private:
                 return el == g_dynamic.focus;
             case PseudoKind::FocusWithin:
                 return chain_contains(g_dynamic.focus, el);
+            case PseudoKind::Host:
+            case PseudoKind::Slotted: {
+                if (!host_) return false;
+                bool place = p.kind == PseudoKind::Host ? el == host_
+                                                        : el->parent == host_ && el->tag != "vasco-shadow-root";
+                if (!place) return false;
+                if (p.args.empty()) return true;
+                for (const CompoundSelector& c : p.args) {
+                    if (compound(c, el)) return true;
+                }
+                return false;
+            }
             case PseudoKind::Before:
             case PseudoKind::After:
             case PseudoKind::Never:
@@ -2084,24 +2135,42 @@ int radius_corner(const std::string& prop) {
     return -1;
 }
 
+// Composes the transform functions in order as a 2D matrix, then splits it into the translate,
+// rotate and scale the layout applies. Percentage translations stay relative to the box size.
+// Skew has no counterpart in the renderer and is left out of the result.
 void parse_transform(const std::string& v, const LengthContext& ctx, Transform& out) {
     out = Transform{};
+    double ma = 1, mb = 0, mc = 0, md = 1;
+    double e_px = 0, e_w = 0, e_h = 0, f_px = 0, f_w = 0, f_h = 0;
+    double turned = 0;
+    auto translate = [&](const Length& x, const Length& y) {
+        e_px += ma * x.px + mc * y.px;
+        e_w += ma * x.percent;
+        e_h += mc * y.percent;
+        f_px += mb * x.px + md * y.px;
+        f_w += mb * x.percent;
+        f_h += md * y.percent;
+    };
+    auto linear = [&](double p, double q, double r, double t) {
+        double na = ma * p + mc * r, nb = mb * p + md * r;
+        double nc = ma * q + mc * t, nd = mb * q + md * t;
+        ma = na;
+        mb = nb;
+        mc = nc;
+        md = nd;
+    };
     size_t i = 0;
     while (i < v.size()) {
         size_t open = v.find('(', i);
         if (open == std::string::npos) break;
-        std::string name = trim(v.substr(i, open - i));
+        std::string name = to_lower(trim(v.substr(i, open - i)));
         size_t close = matching_paren(v, open);
         if (close == std::string::npos) break;
         std::vector<std::string> args = split_top_level(v.substr(open + 1, close - open - 1), ',');
         i = close + 1;
 
-        auto add_length = [&](size_t k, Length& into) {
-            Length l;
-            if (k >= args.size() || !parse_length(args[k], ctx, l, false)) return false;
-            into.px += l.px;
-            into.percent += l.percent;
-            return true;
+        auto length = [&](size_t k, Length& into) {
+            return k < args.size() && parse_length(args[k], ctx, into, false);
         };
         auto number = [&](size_t k, double& value) {
             if (k >= args.size()) return false;
@@ -2110,45 +2179,97 @@ void parse_transform(const std::string& v, const LengthContext& ctx, Transform& 
             return end != args[k].c_str();
         };
         float a = 1, b = 1;
+        Length x, y;
         if (name == "translate" || name == "translate3d") {
-            if (add_length(0, out.translate_x)) add_length(1, out.translate_y);
+            if (length(0, x)) {
+                length(1, y);
+                translate(x, y);
+            }
         } else if (name == "translatex") {
-            add_length(0, out.translate_x);
+            if (length(0, x)) translate(x, y);
         } else if (name == "translatey") {
-            add_length(0, out.translate_y);
+            if (length(0, y)) translate(x, y);
         } else if (name == "scale" || name == "scale3d") {
             if (!args.empty() && parse_factor(args[0], a)) {
                 b = a;
                 if (args.size() > 1) parse_factor(args[1], b);
-                out.scale_x *= a;
-                out.scale_y *= b;
+                linear(a, 0, 0, b);
             }
         } else if (name == "scalex") {
-            if (!args.empty() && parse_factor(args[0], a)) out.scale_x *= a;
+            if (!args.empty() && parse_factor(args[0], a)) linear(a, 0, 0, 1);
         } else if (name == "scaley") {
-            if (!args.empty() && parse_factor(args[0], a)) out.scale_y *= a;
-        } else if (name == "rotate" || name == "rotatez") {
-            if (!args.empty() && parse_angle(args[0], a)) out.rotate_deg += a;
-        } else if (name == "rotate3d") {
-            double z = 0;
-            if (args.size() == 4 && number(2, z) && z != 0 && parse_angle(args[3], a)) out.rotate_deg += z < 0 ? -a : a;
+            if (!args.empty() && parse_factor(args[0], a)) linear(1, 0, 0, a);
+        } else if (name == "rotate" || name == "rotatez" || name == "rotate3d") {
+            double z = 1;
+            bool ok = false;
+            if (name == "rotate3d") {
+                ok = args.size() == 4 && number(2, z) && z != 0 && parse_angle(args[3], a);
+                if (z < 0) a = -a;
+            } else {
+                ok = !args.empty() && parse_angle(args[0], a);
+            }
+            if (ok) {
+                double rad = a * kPi / 180.0;
+                linear(std::cos(rad), -std::sin(rad), std::sin(rad), std::cos(rad));
+                turned += a;
+            }
+        } else if (name == "skew" || name == "skewx" || name == "skewy") {
+            float ax = 0, ay = 0;
+            if (name == "skewy") {
+                if (!args.empty()) parse_angle(args[0], ay);
+            } else {
+                if (!args.empty()) parse_angle(args[0], ax);
+                if (name == "skew" && args.size() > 1) parse_angle(args[1], ay);
+            }
+            linear(1, std::tan(ax * kPi / 180.0), std::tan(ay * kPi / 180.0), 1);
         } else if ((name == "matrix" && args.size() == 6) || (name == "matrix3d" && args.size() == 16)) {
             bool flat = name == "matrix";
             double m[16] = {};
             bool ok = true;
             for (size_t k = 0; k < args.size(); k++) ok = ok && number(k, m[k]);
             if (!ok) continue;
-            double tx = flat ? m[4] : m[12], ty = flat ? m[5] : m[13];
+            Length tx, ty;
+            tx.px = (float)(flat ? m[4] : m[12]);
+            ty.px = (float)(flat ? m[5] : m[13]);
+            translate(tx, ty);
             double c = flat ? m[2] : m[4], d = flat ? m[3] : m[5];
-            out.translate_x.px += (float)tx;
-            out.translate_y.px += (float)ty;
-            out.scale_x *= (float)std::hypot(m[0], m[1]);
-            out.scale_y *= (float)std::hypot(c, d);
-            out.rotate_deg += (float)(std::atan2(m[1], m[0]) * 180.0 / kPi);
+            linear(m[0], c, m[1], d);
+            turned += std::atan2(m[1], m[0]) * 180.0 / kPi;
         }
     }
+
+    double det = ma * md - mb * mc;
+    double h = std::hypot(ma, mb);
+    double sx = 0, sy = 0, angle = 0;
+    if (h < 1e-9) {
+        sy = std::hypot(mc, md);
+    } else if (det >= 0) {
+        sx = h;
+        angle = std::atan2(mb, ma) * 180.0 / kPi;
+        sy = det / h;
+    } else {
+        sx = -h;
+        angle = std::atan2(-mb, -ma) * 180.0 / kPi;
+        sy = det / sx;
+    }
+    angle += 360.0 * std::round((turned - angle) / 360.0);
+    if (std::fabs(angle) < 1e-6) angle = 0;
+    out.scale_x = std::fabs(sx - 1) < 1e-6 ? 1.0f : (float)sx;
+    out.scale_y = std::fabs(sy - 1) < 1e-6 ? 1.0f : (float)sy;
+    out.rotate_deg = (float)angle;
+    out.translate_x.px = (float)e_px;
+    out.translate_x.percent = (float)e_w;
+    out.translate_x_of_h = (float)e_h;
+    out.translate_y.px = (float)f_px;
+    out.translate_y.percent = (float)f_h;
+    out.translate_y_of_w = (float)f_w;
+    for (float* f : {&out.translate_x.px, &out.translate_x.percent, &out.translate_x_of_h, &out.translate_y.px,
+                     &out.translate_y.percent, &out.translate_y_of_w}) {
+        if (std::fabs(*f) < 1e-4f) *f = 0;
+    }
     out.none = out.scale_x == 1 && out.scale_y == 1 && out.rotate_deg == 0 && out.translate_x.px == 0 &&
-               out.translate_x.percent == 0 && out.translate_y.px == 0 && out.translate_y.percent == 0;
+               out.translate_x.percent == 0 && out.translate_y.px == 0 && out.translate_y.percent == 0 &&
+               out.translate_x_of_h == 0 && out.translate_y_of_w == 0;
 }
 
 void parse_individual(const std::string& prop, const std::string& v, const LengthContext& ctx, Transform& out) {
@@ -2471,6 +2592,9 @@ public:
         static const ComputedStyle initial;
         if (!el || el->type != NodeType::Element) return;
         const Node* parent = element_parent(el);
+        if (const Node* slot = assigned_slot(el)) {
+            if (out.count(slot)) parent = slot;
+        }
         const ComputedStyle* parent_style = &initial;
         if (parent) {
             auto it = out.find(parent);
@@ -2529,6 +2653,10 @@ private:
         int origin;
         int order;
         std::vector<size_t> ancestors;
+        const Node* scope = nullptr;
+        const Node* host = nullptr;
+        bool host_rule = false;
+        bool slotted_rule = false;
     };
 
     struct Matched {
@@ -2550,6 +2678,26 @@ private:
     int vw_, vh_;
     int root_font_px_ = 16;
     bool pseudo_rules_ = false;
+    const Node* el_scope_ = nullptr;
+
+    // The shadow root an element belongs to, or null in the document tree.
+    static const Node* shadow_scope(const Node* el) {
+        for (const Node* p = el->parent; p; p = p->parent) {
+            if (p->type == NodeType::Element && p->tag == "vasco-shadow-root") return p;
+        }
+        return nullptr;
+    }
+
+    // Shadow DOM: a shadow tree's own sheets style only that tree (and its host through :host),
+    // and the document's sheets stop at the shadow boundary. Inherited values still flow in.
+    bool in_scope(const Entry& entry, const Node* el) const {
+        if (entry.origin == 0) return true;
+        if (el->tag == "vasco-shadow-root") return false;
+        if (!entry.scope) return el_scope_ == nullptr;
+        if (el_scope_ == entry.scope) return true;
+        if (entry.host_rule && el == entry.host) return true;
+        return entry.slotted_rule && el->parent == entry.host;
+    }
 
     void add_sheet(const Stylesheet& sheet, int origin, int& order) {
         for (const StyleRule& rule : sheet.rules) {
@@ -2567,6 +2715,12 @@ private:
                 const CompoundSelector& last = selector.parts.back();
                 if (!last.pseudo_element.empty()) pseudo_rules_ = true;
                 Entry entry{&selector, &rule, origin, rule_order, {}};
+                entry.scope = sheet.scope;
+                entry.host = sheet.scope_host;
+                for (const PseudoClass& p : last.pseudos) {
+                    if (p.kind == PseudoKind::Host) entry.host_rule = true;
+                    if (p.kind == PseudoKind::Slotted) entry.slotted_rule = true;
+                }
                 for (size_t i = 0; i + 1 < selector.parts.size(); i++) {
                     char combinator = selector.combinators[i];
                     if (combinator != ' ' && combinator != '>') continue;
@@ -2607,13 +2761,32 @@ private:
             stored.before_node = make_pseudo(node, stored, "before", out);
             stored.after_node = make_pseudo(node, stored, "after", out);
         }
-        bool has_elements = false;
+        bool slot = node->tag == "slot";
+        bool has_elements = slot;
         for (const auto& child : node->children) {
             if (child->type == NodeType::Element) has_elements = true;
         }
         if (!has_elements) return;
+        const Node* shadow = shadow_root_child(node);
         enter(node, 1);
-        for (const auto& child : node->children) visit(child.get(), stored, out);
+        for (const auto& child : node->children) {
+            if (shadow && child.get() != shadow) continue;
+            visit(child.get(), stored, out);
+        }
+        if (slot) {
+            if (const Node* host = slot_host_of(node)) {
+                for (const auto& child : host->children) {
+                    if (child->type == NodeType::Element && assigned_slot(child.get()) == node) {
+                        visit(child.get(), stored, out);
+                    }
+                }
+            }
+        }
+        if (shadow) {
+            for (const auto& child : node->children) {
+                if (child.get() != shadow && !out.count(child.get())) visit(child.get(), stored, out);
+            }
+        }
         enter(node, -1);
     }
 
@@ -2663,7 +2836,11 @@ private:
         for (const Entry& entry : list) {
             if (entry.selector->parts.back().pseudo_element != pseudo) continue;
             if (!entry.ancestors.empty() && !ancestors_possible(entry)) continue;
-            if (!matcher_.matches(*entry.selector, el)) continue;
+            if (!in_scope(entry, el)) continue;
+            matcher_.set_host(entry.host);
+            bool hit = matcher_.matches(*entry.selector, el);
+            matcher_.set_host(nullptr);
+            if (!hit) continue;
             int index = 0;
             for (const Declaration& decl : entry.rule->declarations) {
                 int rank = entry.origin == 0 ? (decl.important ? 6 : 0) : (decl.important ? 4 : 2);
@@ -2705,6 +2882,7 @@ private:
 
     void gather(const Node* el, const std::string& pseudo, std::vector<Matched>& matched) {
         const Index& index = pseudo.empty() ? normal_ : pseudo_;
+        el_scope_ = shadow_scope(el);
         const std::string& id = el->attr("id");
         if (!id.empty()) {
             auto it = index.by_id.find(id);
@@ -3255,6 +3433,14 @@ private:
 };
 
 }  // namespace
+
+void set_prefers_dark_scheme(bool dark) { g_prefers_dark = dark; }
+
+bool css_color(const std::string& text, uint32_t& rgb, float& alpha) {
+    std::string t = to_lower(trim(text));
+    if (t.empty() || t == "currentcolor" || t == "inherit" || t == "initial") return false;
+    return parse_color_alpha(t, 0, rgb, alpha);
+}
 
 bool media_matches(const std::string& query, int viewport_width, int viewport_height) {
     std::string q = to_lower(trim(query));

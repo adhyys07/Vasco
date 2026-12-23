@@ -173,6 +173,14 @@ void Settings::load() {
             youtube_frontend = value;
         } else if (key == "block_ads") {
             block_ads = value == "1";
+        } else if (key == "dark_ui") {
+            dark_ui = value == "1";
+        } else if (key == "force_dark_pages") {
+            force_dark_pages = value == "1";
+        } else if (key == "restore_session") {
+            restore_session = value == "1";
+        } else if (key == "offer_passwords") {
+            offer_passwords = value == "1";
         }
     }
     if (history.size() > kMaxHistory) {
@@ -196,7 +204,11 @@ void Settings::save() const {
             << "redirect_google=" << (redirect_google ? 1 : 0) << '\n'
             << "redirect_youtube=" << (redirect_youtube ? 1 : 0) << '\n'
             << "youtube_frontend=" << clean(youtube_frontend) << '\n'
-            << "block_ads=" << (block_ads ? 1 : 0) << '\n';
+            << "block_ads=" << (block_ads ? 1 : 0) << '\n'
+            << "dark_ui=" << (dark_ui ? 1 : 0) << '\n'
+            << "force_dark_pages=" << (force_dark_pages ? 1 : 0) << '\n'
+            << "restore_session=" << (restore_session ? 1 : 0) << '\n'
+            << "offer_passwords=" << (offer_passwords ? 1 : 0) << '\n';
         for (const auto& zoom : site_zoom) {
             out << "zoom\t" << clean(zoom.first) << '\t' << zoom.second << '\n';
         }

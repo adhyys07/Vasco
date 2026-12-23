@@ -11,6 +11,9 @@ constexpr int kTabStripHeight = 34;
 constexpr int kNavBarHeight = 40;
 constexpr int kToolbarHeight = kTabStripHeight + kNavBarHeight;
 
+// Switches the toolbar, tabs and menu between light and dark colors.
+void set_chrome_dark(bool dark);
+
 
 enum class ChromeAction {
     None,

@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -32,11 +34,15 @@
 #include "dom/html.h"
 #include "layout/layout.h"
 #include "net/adblock.h"
+#include "net/passwords.h"
 #include "net/http.h"
 #include "net/profile.h"
 #include "net/storage.h"
 #include "net/url.h"
+#include "ui/canvas.h"
+#include "ui/pip.h"
 #include "ui/chrome.h"
+#include "ui/crash.h"
 #include "ui/findbar.h"
 #include "ui/images.h"
 #include "ui/render.h"
@@ -664,7 +670,9 @@ DisplayList scale_list(const DisplayList& in, int zoom) {
 const char* const kPageStyle =
     "<style>body{font-family:arial,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;color:#202124}"
     "h1{font-size:28px}h2{font-size:18px;margin-top:28px}.row{margin:10px 0}.muted{color:#5f6368}"
-    ".notice{background:#e6f4ea;padding:8px 12px}td{padding:4px 24px 4px 0}</style>";
+    ".notice{background:#e6f4ea;padding:8px 12px}td{padding:4px 24px 4px 0}"
+    "@media (prefers-color-scheme: dark){body{background:#202124;color:#e8eaed}a{color:#8ab4f8}"
+    ".muted{color:#9aa0a6}.notice{background:#1e3a2a}}</style>";
 const char* const kDot = " \xC2\xB7 ";
 
 std::string checked_attr(bool on) { return on ? " checked" : ""; }
@@ -708,6 +716,15 @@ std::string settings_page(const Settings& s, const std::string& notice) {
     }
     html += "</select></div><div class=\"row\"><input type=\"checkbox\" name=\"link_preview\" value=\"1\"" +
             checked_attr(s.show_link_preview) + "> Show a link's address at the bottom of the window</div>"
+            "<div class=\"row\"><input type=\"checkbox\" name=\"dark_ui\" value=\"1\"" + checked_attr(s.dark_ui) +
+            "> Dark theme for the toolbar, menus and Vasco's own pages <span class=\"muted\">(sites with a dark "
+            "theme of their own switch to it too)</span></div>"
+            "<div class=\"row\"><input type=\"checkbox\" name=\"force_dark_pages\" value=\"1\"" +
+            checked_attr(s.force_dark_pages) + "> Show every web page in dark colors</div>"
+            "<h2>On startup</h2><div class=\"row\"><input type=\"checkbox\" name=\"restore_session\" value=\"1\"" +
+            checked_attr(s.restore_session) + "> Reopen the tabs from last time</div>"
+            "<h2>Passwords</h2><div class=\"row\"><input type=\"checkbox\" name=\"offer_passwords\" value=\"1\"" +
+            checked_attr(s.offer_passwords) + "> Offer to save passwords <a href=\"about:passwords\">Saved passwords</a></div>"
             "<div class=\"row\"><button type=\"submit\" name=\"save\" value=\"1\">Save settings</button></div></form>"
             "<h2>Privacy</h2>"
             "<div class=\"row\"><a href=\"about:settings?clear_history=1\">Clear browsing history</a> <span class=\"muted\">(" +
@@ -778,6 +795,9 @@ std::string about_page() {
         {"Ctrl H", "History"},
         {"Ctrl U", "View page source"},
         {"F11", "Full screen"},
+        {"F12,  Ctrl Shift I", "DevTools: the page's console, errors and element tree"},
+        {"F9", "Reader view: just the article, in a clean layout"},
+        {"Ctrl J", "Downloads"},
         {"Alt F,  Alt E", "Open the menu"},
         {"Ctrl Shift Delete", "Clear browsing data"},
     };
@@ -843,6 +863,368 @@ std::string format_bytes(long long n) {
     return buf;
 }
 
+
+// ---- iframes: each one is a document of its own, fetched and parsed on a thread, then styled,
+// laid out at the size of its box and drawn inside it. Frames run no script.
+
+struct FrameJob {
+    std::mutex m;
+    bool done = false;
+    bool ok = false;
+    std::string error;
+    Url url;
+    std::unique_ptr<Node> doc;
+    std::vector<Stylesheet> sheets;
+};
+
+void frame_sheet(const std::string& css, const Url& base, const std::string& media, std::vector<Stylesheet>& out,
+                 int& budget, int depth) {
+    Stylesheet sheet = parse_stylesheet(css);
+    for (const CssImport& import : sheet.imports) {
+        if (depth >= 2 || budget <= 0) break;
+        Url url;
+        Url final_url;
+        std::string err;
+        HttpResponse r;
+        if (!resolve_url(base, import.url, url, err) || adblock_blocks(url)) continue;
+        budget--;
+        if (http_get(url, r, final_url, err) && r.status < 400) frame_sheet(r.body, final_url, import.media, out, budget, depth + 1);
+    }
+    if (!trim(media).empty()) {
+        for (StyleRule& rule : sheet.rules) rule.media.insert(rule.media.begin(), media);
+    }
+    absolutize_sheet(sheet, base);
+    out.push_back(std::move(sheet));
+}
+
+void frame_sheets(const Node* node, const Url& base, std::vector<Stylesheet>& out, int& budget) {
+    if (node->type == NodeType::Element) {
+        if (node->tag == "template" || node->tag == "noscript" || node->tag == "script") return;
+        std::string media = node->attr("media");
+        if (node->tag == "style") {
+            frame_sheet(text_content(node), base, media, out, budget, 0);
+            return;
+        }
+        const std::string& href = node->attr("href");
+        if (node->tag == "link" && has_token(node->attr("rel"), "stylesheet") && !href.empty() && budget > 0) {
+            Url url;
+            Url final_url;
+            std::string err;
+            HttpResponse r;
+            if (resolve_url(base, href, url, err) && !adblock_blocks(url)) {
+                budget--;
+                if (http_get(url, r, final_url, err) && r.status < 400) frame_sheet(r.body, final_url, media, out, budget, 0);
+            }
+        }
+    }
+    for (const auto& child : node->children) frame_sheets(child.get(), base, out, budget);
+}
+
+// X-Frame-Options and CSP frame-ancestors: pages that ask not to be framed are not shown.
+bool frame_allowed(const HttpResponse& r, const Url& page, const Url& top) {
+    bool same = page.scheme == top.scheme && page.host == top.host && page.port == top.port;
+    auto xfo = r.headers.find("x-frame-options");
+    if (xfo != r.headers.end()) {
+        std::string v = lower(trim(xfo->second));
+        if (v == "deny") return false;
+        if (v == "sameorigin" && !same) return false;
+    }
+    auto csp = r.headers.find("content-security-policy");
+    if (csp != r.headers.end()) {
+        std::string v = lower(csp->second);
+        size_t at = v.find("frame-ancestors");
+        if (at != std::string::npos) {
+            std::string list = v.substr(at + 15, v.find(';', at) == std::string::npos ? std::string::npos : v.find(';', at) - at - 15);
+            if (list.find("'none'") != std::string::npos) return false;
+            if (list.find('*') == std::string::npos && list.find(top.host) == std::string::npos &&
+                !(same && list.find("'self'") != std::string::npos)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void start_frame_job(std::shared_ptr<FrameJob> job, Url url, std::string srcdoc, bool has_srcdoc, Url top) {
+    std::thread([job, url, srcdoc, has_srcdoc, top] {
+        std::string html;
+        Url final_url = url;
+        bool ok = false;
+        std::string error;
+        if (has_srcdoc) {
+            html = srcdoc;
+            final_url = top;
+            ok = true;
+        } else if (adblock_blocks(url)) {
+            error = "blocked";
+        } else {
+            HttpResponse r;
+            if (!http_get(url, r, final_url, error)) {
+            } else if (r.status >= 400) {
+                error = "HTTP " + std::to_string(r.status);
+            } else if (!frame_allowed(r, final_url, top)) {
+                error = "the page does not allow framing";
+            } else {
+                auto type = r.headers.find("content-type");
+                std::string t = type == r.headers.end() ? "" : lower(type->second);
+                if (!t.empty() && t.find("html") == std::string::npos && t.find("xml") == std::string::npos &&
+                    t.find("text/plain") == std::string::npos) {
+                    error = "not a web page (" + t + ")";
+                } else {
+                    html = std::move(r.body);
+                    ok = true;
+                }
+            }
+        }
+        std::unique_ptr<Node> doc;
+        std::vector<Stylesheet> sheets;
+        if (ok) {
+            doc = parse_html(html);
+            int budget = 12;
+            if (doc) frame_sheets(doc.get(), final_url, sheets, budget);
+        }
+        {
+            std::lock_guard<std::mutex> lock(job->m);
+            job->ok = ok && doc;
+            job->error = error;
+            job->url = final_url;
+            job->doc = std::move(doc);
+            job->sheets = std::move(sheets);
+            job->done = true;
+        }
+        if (g_wake_event != (Uint32)-1) {
+            SDL_Event e{};
+            e.type = g_wake_event;
+            SDL_PushEvent(&e);
+        }
+    }).detach();
+}
+
+// ---- Dark theme.
+
+bool g_dark_ui = false;
+
+// The light colors used by the popup menus and the status bubble, and their dark versions.
+uint32_t ui_color(uint32_t light) {
+    if (!g_dark_ui) return light;
+    switch (light) {
+        case 0xFFFFFF: return 0x292A2D;
+        case 0xCFCFCF: return 0x101114;
+        case 0xB4B4B4: return 0x5F6368;
+        case 0xE0E0E0: return 0x4A4B50;
+        case 0xD2E3FC: return 0x394457;
+        case 0xEDEDED: return 0x3C3D41;
+        case 0xE8F0FE: return 0x33405A;
+        case 0x1A1A1A: return 0xE8EAED;
+        case 0xA8A8A8: return 0x7A7C80;
+        case 0xB0B0B0: return 0x6A6C70;
+        case 0xF1F3F4: return 0x35363A;
+        case 0xC8C8C8: return 0x5F6368;
+        case 0x3C4043: return 0xE8EAED;
+        default: return light;
+    }
+}
+
+// Forced dark pages: keeps a color's hue but moves its lightness, light backgrounds to dark and
+// dark text to light. Colors that are already right (dark backgrounds, light text) barely move.
+uint32_t dark_variant(uint32_t rgb, bool text) {
+    float r = ((rgb >> 16) & 255) / 255.0f, g = ((rgb >> 8) & 255) / 255.0f, b = (rgb & 255) / 255.0f;
+    float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+    float l = (mx + mn) / 2, d = mx - mn, h = 0, s = 0;
+    if (d > 0) {
+        s = l > 0.5f ? d / (2 - mx - mn) : d / (mx + mn);
+        if (mx == r) h = (g - b) / d + (g < b ? 6 : 0);
+        else if (mx == g) h = (b - r) / d + 2;
+        else h = (r - g) / d + 4;
+        h /= 6;
+    }
+    float edge = std::min(l, 1 - l);
+    float nl = text ? 0.92f - edge * 0.8f : 0.08f + edge * 0.8f;
+    if (!text) s *= 0.85f;
+    auto channel = [](float p, float q, float t) {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1.0f / 6) return p + (q - p) * 6 * t;
+        if (t < 0.5f) return q;
+        if (t < 2.0f / 3) return p + (q - p) * (2.0f / 3 - t) * 6;
+        return p;
+    };
+    float out[3];
+    for (int step = 0; step < 12; step++) {
+        float q = nl < 0.5f ? nl * (1 + s) : nl + s - nl * s;
+        float p = 2 * nl - q;
+        out[0] = channel(p, q, h + 1.0f / 3);
+        out[1] = channel(p, q, h);
+        out[2] = channel(p, q, h - 1.0f / 3);
+        // Saturated blues and reds look darker than their lightness says: brighten text until it reads.
+        float luma = 0.2126f * out[0] + 0.7152f * out[1] + 0.0722f * out[2];
+        if (!text || luma >= 0.55f || nl >= 0.95f) break;
+        nl = std::min(0.95f, nl + 0.05f);
+    }
+    auto byte = [](float v) { return (uint32_t)std::lround(std::max(0.0f, std::min(1.0f, v)) * 255); };
+    return (byte(out[0]) << 16) | (byte(out[1]) << 8) | byte(out[2]);
+}
+
+void darken_page(DisplayList& dl) {
+    dl.background = dark_variant(dl.background, false);
+    for (RectCmd& r : dl.rects) {
+        if (r.marker || r.image >= 0 || r.video >= 0) continue;
+        r.color = dark_variant(r.color, false);
+        for (uint32_t& c : r.ring_color) c = dark_variant(c, false);
+        if (r.gradient) {
+            auto g = std::make_shared<Gradient>(*r.gradient);
+            for (GradientStop& stop : g->stops) stop.rgb = dark_variant(stop.rgb, false);
+            g->key += "#dark";
+            r.gradient = g;
+        }
+    }
+    for (TextRun& t : dl.texts) {
+        t.color = dark_variant(t.color, true);
+        if (t.has_background) t.background = dark_variant(t.background, false);
+    }
+}
+
+// ---- Downloads.
+
+struct DownloadEntry {
+    std::string path;
+    std::string url;
+    long long size = 0;
+    long long time = 0;
+};
+
+bool file_exists(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return (bool)f;
+}
+
+std::string join_path(const std::string& dir, const std::string& name) {
+#ifdef _WIN32
+    return dir + "\\" + name;
+#else
+    return dir + "/" + name;
+#endif
+}
+
+std::string downloads_dir() {
+#ifdef _WIN32
+    const char* home = std::getenv("USERPROFILE");
+#else
+    const char* home = std::getenv("HOME");
+#endif
+    if (!home || !*home) return profile_dir();
+    std::string dir = join_path(home, "Downloads");
+    make_dir(dir);
+    return dir;
+}
+
+std::string header_of(const HttpResponse& r, const char* name) {
+    auto it = r.headers.find(name);
+    return it == r.headers.end() ? "" : it->second;
+}
+
+std::string mime_type(const HttpResponse& r) {
+    std::string type = lower(trim(header_of(r, "content-type")));
+    return trim(type.substr(0, type.find(';')));
+}
+
+// Files Vasco cannot show as a page: archives, programs, PDFs and anything the server marks as
+// an attachment. Images, audio and video are shown instead, on a page of their own.
+bool should_download(const HttpResponse& r) {
+    if (lower(header_of(r, "content-disposition")).find("attachment") != std::string::npos) return true;
+    std::string type = mime_type(r);
+    if (type.empty() || type.rfind("text/", 0) == 0 || type.rfind("image/", 0) == 0 ||
+        type.rfind("video/", 0) == 0 || type.rfind("audio/", 0) == 0) {
+        return false;
+    }
+    for (const char* shown : {"html", "xml", "json", "javascript", "ecmascript", "mpegurl", "dash+xml"}) {
+        if (type.find(shown) != std::string::npos) return false;
+    }
+    return true;
+}
+
+// "image", "video" or "audio" when the response is a bare media file, else "".
+std::string media_kind(const HttpResponse& r) {
+    std::string type = mime_type(r);
+    for (const char* kind : {"image", "video", "audio"}) {
+        if (type.rfind(std::string(kind) + "/", 0) == 0) return kind;
+    }
+    return "";
+}
+
+std::string media_document(const std::string& kind, const Url& url) {
+    std::string src = escape_html(url.to_string());
+    std::string name = url.path.substr(0, url.path.find_first_of("?#"));
+    name = url_decode(name.substr(name.find_last_of('/') + 1));
+    std::string html = "<html><head><title>" + escape_html(name.empty() ? url.host : name) +
+                       "</title><style>body{margin:0;background:#0e0e0e;text-align:center}"
+                       "img,video{max-width:100%;margin-top:8px}audio{margin-top:40px;width:80%}</style></head><body>";
+    if (kind == "image") html += "<img src=\"" + src + "\" alt=\"\">";
+    else if (kind == "video") html += "<video src=\"" + src + "\" controls autoplay></video>";
+    else html += "<audio src=\"" + src + "\" controls autoplay></audio>";
+    return html + "</body></html>";
+}
+
+std::string download_name(const HttpResponse& r, const Url& url) {
+    std::string name;
+    std::string disposition = header_of(r, "content-disposition");
+    std::string low = lower(disposition);
+    size_t at = low.find("filename*=");
+    if (at != std::string::npos) {
+        name = disposition.substr(at + 10);
+        name = name.substr(0, name.find(';'));
+        size_t quote = name.find("''");
+        if (quote != std::string::npos) name = name.substr(quote + 2);
+        name = url_decode(trim(name));
+    } else if ((at = low.find("filename=")) != std::string::npos) {
+        name = trim(disposition.substr(at + 9));
+        if (!name.empty() && name[0] == '"') {
+            name = name.substr(1, name.find('"', 1) - 1);
+        } else {
+            name = trim(name.substr(0, name.find(';')));
+        }
+    }
+    if (name.empty()) {
+        std::string path = url.path.substr(0, url.path.find_first_of("?#"));
+        name = url_decode(path.substr(path.find_last_of('/') + 1));
+    }
+    std::string clean;
+    for (char c : name) {
+        unsigned char u = (unsigned char)c;
+        clean += (u < 32 || std::string("\\/:*?\"<>|").find(c) != std::string::npos) ? '_' : c;
+    }
+    while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+    while (!clean.empty() && (clean[0] == '.' || clean[0] == ' ')) clean.erase(0, 1);
+    if (clean.size() > 150) clean = clean.substr(clean.size() - 150);
+    return clean.empty() ? "download" : clean;
+}
+
+// "name.zip", or "name (1).zip" and so on when that file is already there.
+std::string unique_path(const std::string& dir, const std::string& name) {
+    std::string path = join_path(dir, name);
+    size_t dot = name.find_last_of('.');
+    if (dot == 0 || dot == std::string::npos) dot = name.size();
+    for (int i = 1; file_exists(path) && i < 1000; i++) {
+        path = join_path(dir, name.substr(0, dot) + " (" + std::to_string(i) + ")" + name.substr(dot));
+    }
+    return path;
+}
+
+// Opens a file with its usual program, or shows it in the file manager.
+void open_path(const std::string& path, bool reveal) {
+#ifdef _WIN32
+    std::string arg = reveal ? "/select,\"" + path + "\"" : "\"" + path + "\"";
+    _spawnlp(_P_NOWAIT, "explorer.exe", "explorer.exe", arg.c_str(), (const char*)nullptr);
+#else
+    std::string target = reveal ? path.substr(0, path.find_last_of('/')) : path;
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("xdg-open", "xdg-open", target.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+#endif
+}
+
 // A tab that is not shown keeps just enough to come back: its address, history, scroll and the page HTML.
 struct TabState {
     Url current;
@@ -879,6 +1261,8 @@ struct Browser : LayoutBridge {
     std::map<std::string, std::string> css_cache;
     StyleMap styles;
     int styled_width = -1;
+    std::vector<const Node*> pending_restyle;
+    bool pending_restyle_all = false;
     int styled_height = -1;
     bool has_refresh = false;
     Url refresh_url;
@@ -917,6 +1301,40 @@ struct Browser : LayoutBridge {
     uint32_t js_flush_window = 0;
     double js_flush_spent = 0;
     int scroll_reported = 0;
+    std::deque<std::pair<std::string, std::string>> console_entries;
+    int console_dropped = 0;
+    std::string devtools_html;
+    // iframes, by their element. See FrameJob.
+    struct Frame {
+        std::string key;
+        std::shared_ptr<FrameJob> job;
+        Url url;
+        std::unique_ptr<Node> doc;
+        std::vector<Stylesheet> sheets;
+        StyleMap styles;
+        ImageMap images;
+        DisplayList dl;
+        int styled_w = -1, styled_h = -1;
+        int scroll = 0;
+        int x = 0, y = 0, w = 0, h = 0;
+        bool fixed = false;
+        bool shown = false;
+    };
+    std::unordered_map<const Node*, Frame> frames;
+    int iframe_placeholder = -1;
+    PasswordStore passwords;
+    SavedLogin pending_login;
+    SavedLogin login_offer;
+    bool has_pending_login = false;
+    bool autofilled = false;
+    std::string reader_html;
+    // <canvas>: what was last handed to the image store, and images made with new Image().
+    std::unordered_map<const Node*, std::pair<int, uint64_t>> canvas_uploads;
+    std::unordered_map<const Node*, int> loose_images;
+    std::vector<DownloadEntry> downloads;
+    std::string notice;
+    Uint32 notice_until = 0;
+    std::string session_written;
     DisplayList zoomed_list;
     int zoomed_generation = -1;
     int zoomed_zoom = -1;
@@ -949,7 +1367,8 @@ struct Browser : LayoutBridge {
 
     enum class PopupAction {
         None, OpenLinkTab, CopyLink, Copy, SearchSelection, OpenImageTab, CopyImage,
-        Back, Forward, Reload, SelectAll, ViewSource, Paste, ChooseOption
+        Back, Forward, Reload, SelectAll, ViewSource, Paste, ChooseOption, SavePassword, NeverPassword,
+        PictureInPicture
     };
     struct PopupItem {
         std::string label;
@@ -969,6 +1388,7 @@ struct Browser : LayoutBridge {
         std::vector<PopupItem> items;
     };
     Popup popup;
+    PipWindow pip;
     static constexpr int kPopupRow = 28;
     ScrollOffsets box_scroll;
     std::vector<TabState> tabs = std::vector<TabState>(1);
@@ -1006,8 +1426,10 @@ struct Browser : LayoutBridge {
     }
 
     void add_sheet(const std::string& css, const Url& base, std::vector<std::string> media,
-                   int depth, int& budget) {
+                   int depth, int& budget, const Node* scope = nullptr) {
         Stylesheet sheet = parse_stylesheet(css);
+        sheet.scope = scope;
+        sheet.scope_host = scope ? scope->parent : nullptr;
         for (const CssImport& import : sheet.imports) {
             if (depth >= kMaxImportDepth) break;
             Url url;
@@ -1016,7 +1438,7 @@ struct Browser : LayoutBridge {
             if (!resolve_url(base, import.url, url, err) || !fetch_css(url, text, budget)) continue;
             std::vector<std::string> nested = media;
             if (!trim(import.media).empty()) nested.push_back(import.media);
-            add_sheet(text, url, nested, depth + 1, budget);
+            add_sheet(text, url, nested, depth + 1, budget, scope);
         }
         for (StyleRule& rule : sheet.rules) {
             rule.media.insert(rule.media.begin(), media.begin(), media.end());
@@ -1025,9 +1447,10 @@ struct Browser : LayoutBridge {
         stylesheets.push_back(std::move(sheet));
     }
 
-    void collect_stylesheets(const Node* node, int& budget) {
+    void collect_stylesheets(const Node* node, int& budget, const Node* scope = nullptr) {
         if (node->type == NodeType::Element) {
             if (node->tag == "template" || node->tag == "noscript") return;
+            if (node->tag == "vasco-shadow-root") scope = node;
             std::vector<std::string> media;
             std::string media_attr = trim(node->attr("media"));
             if (!media_attr.empty()) media.push_back(media_attr);
@@ -1035,7 +1458,7 @@ struct Browser : LayoutBridge {
             if (node->tag == "style") {
                 std::string type = lower(trim(node->attr("type")));
                 if (type.empty() || type == "text/css") {
-                    add_sheet(text_content(node), current, media, 0, budget);
+                    add_sheet(text_content(node), current, media, 0, budget, scope);
                 }
                 return;
             }
@@ -1046,11 +1469,11 @@ struct Browser : LayoutBridge {
                 std::string err;
                 std::string css;
                 if (resolve_url(current, href, url, err) && fetch_css(url, css, budget)) {
-                    add_sheet(css, url, media, 0, budget);
+                    add_sheet(css, url, media, 0, budget, scope);
                 }
             }
         }
-        for (const auto& child : node->children) collect_stylesheets(child.get(), budget);
+        for (const auto& child : node->children) collect_stylesheets(child.get(), budget, scope);
     }
 
     void find_stylesheet_links(const Node* node, std::vector<Url>& urls) {
@@ -1303,8 +1726,11 @@ struct Browser : LayoutBridge {
             std::printf("google block page: %s\n", final_url.to_string().c_str());
             show(blocked_page(final_url), final_url, push_history);
             trusted_page = true;
+        } else if (ok && should_download(response)) {
+            save_download(response, final_url, push_history);
         } else if (ok) {
-            show(response.body, final_url, push_history);
+            std::string kind = media_kind(response);
+            show(kind.empty() ? response.body : media_document(kind, final_url), final_url, push_history);
             if (!private_mode() && (final_url.scheme == "http" || final_url.scheme == "https")) {
                 settings.add_history(final_url.to_string(), page_title);
             }
@@ -1405,8 +1831,14 @@ struct Browser : LayoutBridge {
 
         styles.clear();
         display_list = DisplayList{};
+        invalidate_page_cache();
         media.clear();
         js.reset();
+        canvas::clear();
+        canvas_uploads.clear();
+        loose_images.clear();
+        frames.clear();
+        iframe_placeholder = -1;
         images.clear();
         image_map.clear();
         images_dirty = true;
@@ -1423,10 +1855,16 @@ struct Browser : LayoutBridge {
         viewport(w, h);
         layout_settled = false;
         js_boxes.clear();
+        console_entries.clear();
+        console_dropped = 0;
         js_boxes_generation = -1;
         js.start(document.get(), current, w, h);
         bool sheets_changed = false;
         js.take_dirty(sheets_changed);
+        std::vector<const Node*> ignored_roots;
+        js.take_restyle_roots(ignored_roots);
+        pending_restyle.clear();
+        pending_restyle_all = true;
 
         update_title();
         extensions.set_tab(current, page_title);
@@ -1441,9 +1879,12 @@ struct Browser : LayoutBridge {
         injected_css.clear();
         load_stylesheets();
         find_meta_refresh();
+        autofilled = false;
+        autofill_login();
         relayout();
         layout_settled = true;
         scroll_reported = scroll;
+        offer_save_login();
     }
 
     void update_title() {
@@ -1508,16 +1949,22 @@ struct Browser : LayoutBridge {
                 SDL_StopTextInput();
             }
             update_title();
-            styled_width = styled_height = -1;
+            queue_dom_restyle(sheets_changed);
             needs_layout = true;
         }
+        if (needs_layout && !autofilled) autofill_login();
         if (needs_layout) relayout();
+        upload_canvases();
         return false;
     }
 
     void run_timers() {
         poll_navigation();
         poll_fonts();
+        if (!notice.empty() && SDL_GetTicks() >= notice_until) {
+            notice.clear();
+            needs_paint = true;
+        }
         if (nav.job) needs_paint = true;
         if (document && layout_settled && scroll != scroll_reported) {
             scroll_reported = scroll;
@@ -1526,6 +1973,8 @@ struct Browser : LayoutBridge {
         js.run_timers();
         extensions.run_timers();
         after_js();
+        poll_loose_images();
+        if (poll_frames()) relayout();
         tick_animations();
         deliver_motion_events();
         tick_media();
@@ -1533,10 +1982,58 @@ struct Browser : LayoutBridge {
 
     void tick_media() {
         if (media.tick()) needs_paint = true;
+        sync_pip();
         if (media.take_layout_dirty()) relayout();
         if (!media.has_events()) return;
         for (const MediaManager::Event& e : media.take_events()) js.fire(e.node, e.type, false, false);
         after_js();
+    }
+
+    // Opens or closes the picture-in-picture window to match what the page or the user asked for.
+    void sync_pip() {
+        if (media.take_pip_changed()) {
+            if (media.pip_id() > 0) {
+                if (!pip.open(&media, media.pip_id(), page_title)) media.exit_pip();
+            } else {
+                pip.close();
+            }
+        }
+        if (pip.is_open() && (!media.alive(pip.video()) || media.pip_id() != pip.video())) {
+            pip.close();
+            media.exit_pip();
+        }
+        pip.draw();
+    }
+
+    void pip_event(const SDL_Event& e) {
+        int id = pip.video();
+        switch (pip.handle(e)) {
+            case PipWindow::Action::Close:
+                media.exit_pip();
+                pip.close();
+                break;
+            case PipWindow::Action::Toggle:
+                media.user_activated();
+                media.toggle(id);
+                break;
+            case PipWindow::Action::Seek:
+                media.seek(id, pip.seek_target());
+                break;
+            case PipWindow::Action::None:
+                break;
+        }
+        needs_paint = true;
+    }
+
+    int video_at(int x, int doc_y) const {
+        const std::vector<RectCmd>& rects = display_list.rects;
+        for (auto it = rects.rbegin(); it != rects.rend(); ++it) {
+            const RectCmd& r = *it;
+            if (r.video < 0) continue;
+            int y = r.fixed ? doc_y - scroll : doc_y;
+            if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return r.video;
+        }
+        return -1;
     }
 
     bool media_click(int x, int doc_y) {
@@ -1597,6 +2094,7 @@ struct Browser : LayoutBridge {
         delay = merge(delay, media.next_delay());
         if (media.has_events()) delay = 0;
         if (nav.job) delay = merge(delay, 150);
+        if (!notice.empty()) delay = merge(delay, (int)std::max<Sint64>(0, (Sint64)notice_until - (Sint64)SDL_GetTicks()) + 1);
         return delay;
     }
 
@@ -1607,6 +2105,442 @@ struct Browser : LayoutBridge {
             return http_get(url, out, final_url, err);
         });
         renderer.set_images(&images);
+        canvas::TextBackend text;
+        text.render = [this](const std::string& s, const FontKey& k) { return renderer.text_surface(s, k, 0xFFFFFF); };
+        text.measure = [this](const std::string& s, const FontKey& k) { return renderer.measure(s, k); };
+        text.ascent = [this](const FontKey& k) { return renderer.ascent(k); };
+        text.descent = [this](const FontKey& k) { return renderer.descent(k); };
+        canvas::set_text_backend(text);
+        canvas::set_image_source([this](const Node* n) -> SDL_Surface* {
+            int id = -1;
+            auto loose = loose_images.find(n);
+            if (loose != loose_images.end()) {
+                id = loose->second;
+            } else {
+                auto it = image_map.find(n);
+                if (it != image_map.end()) id = it->second.content.id;
+            }
+            if (id < 0 && n->tag == "img") id = request_image(pick_image_source(n));
+            if (id < 0 || !images.info(id).ready) return nullptr;
+            return images.frame(id, 0, 0).surface;
+        });
+        canvas::set_image_loader([this](const Node* n) {
+            if (n->tag != "img") return;
+            loose_images[n] = request_image(pick_image_source(n));
+        });
+    }
+
+
+    // ---- iframes.
+
+    void update_frames(const std::vector<const Node*>& seen) {
+        for (auto it = frames.begin(); it != frames.end();) {
+            if (std::find(seen.begin(), seen.end(), it->first) == seen.end()) it = frames.erase(it);
+            else ++it;
+        }
+        int started = 0;
+        for (const Node* node : seen) {
+            bool has_srcdoc = node->attrs.count("srcdoc") > 0;
+            std::string src = trim(node->attr("src"));
+            Url url;
+            std::string err;
+            std::string key;
+            if (has_srcdoc) {
+                key = "srcdoc:" + node->attr("srcdoc");
+            } else if (!src.empty() && lower(src.substr(0, 11)) != "javascript:" && lower(src) != "about:blank" &&
+                       resolve_url(current, src, url, err) && (url.scheme == "http" || url.scheme == "https")) {
+                key = url.to_string();
+            }
+            Frame& f = frames[node];
+            if (f.key == key) continue;
+            f = Frame{};
+            f.key = key;
+            if (key.empty() || frames.size() > 16 || started >= 8) continue;
+            started++;
+            f.job = std::make_shared<FrameJob>();
+            start_frame_job(f.job, url, node->attr("srcdoc"), has_srcdoc, current);
+        }
+    }
+
+    bool poll_frames() {
+        bool changed = false;
+        for (auto& kv : frames) {
+            Frame& f = kv.second;
+            if (!f.job) continue;
+            std::lock_guard<std::mutex> lock(f.job->m);
+            if (!f.job->done) continue;
+            if (f.job->ok) {
+                f.url = f.job->url;
+                f.doc = std::move(f.job->doc);
+                f.sheets = std::move(f.job->sheets);
+                f.styled_w = f.styled_h = -1;
+                std::printf("iframe: %s\n", f.url.to_string().c_str());
+            } else {
+                std::printf("iframe: %s not shown: %s\n", f.key.substr(0, 200).c_str(), f.job->error.c_str());
+            }
+            f.job.reset();
+            changed = true;
+        }
+        return changed;
+    }
+
+    int request_image_from(const Url& base, const std::string& raw) {
+        std::string src = trim(raw);
+        if (src.empty()) return -1;
+        if (lower(src.substr(0, 5)) == "data:") return images.request_data_url(src);
+        Url url;
+        std::string err;
+        if (!resolve_url(base, src, url, err)) return -1;
+        return images.request(url);
+    }
+
+    void frame_images(Frame& f) {
+        f.images.clear();
+        std::vector<const Node*> stack{f.doc.get()};
+        while (!stack.empty()) {
+            const Node* node = stack.back();
+            stack.pop_back();
+            if (node->type == NodeType::Element) {
+                auto found = f.styles.find(node);
+                if (found == f.styles.end()) continue;
+                NodeImages entry;
+                bool any = false;
+                if (node->tag == "img") {
+                    entry.content = image_ref(request_image_from(f.url, pick_image_source(node)));
+                    any = true;
+                } else if (node->tag == "svg") {
+                    std::string markup;
+                    svg_markup(node, hex_color(found->second.color), markup, 0);
+                    entry.content = image_ref(images.request_svg(markup));
+                    any = true;
+                }
+                if (!found->second.background_image.url.empty()) {
+                    entry.background = image_ref(request_image_from(f.url, found->second.background_image.url));
+                    any = true;
+                }
+                if (any) f.images[node] = entry;
+                if (node->tag == "svg") continue;
+            }
+            for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) stack.push_back(it->get());
+        }
+    }
+
+    // Lays out each loaded frame inside its box and adds what it draws to the page's display list.
+    void layout_frames() {
+        for (auto& kv : frames) {
+            Frame& f = kv.second;
+            f.shown = false;
+            if (!f.doc) continue;
+            const RectCmd* box = nullptr;
+            for (const RectCmd& r : display_list.rects) {
+                if (r.node == kv.first && r.image >= 0) {
+                    box = &r;
+                    break;
+                }
+            }
+            if (!box || box->w <= 0 || box->h <= 0) continue;
+            RectCmd frame_box = *box;
+            int cx = frame_box.x, cy = frame_box.y, cw = frame_box.w, ch = frame_box.h;
+            if (frame_box.clip_w >= 0) {
+                int ax = frame_box.x + frame_box.clip_x, ay = frame_box.y + frame_box.clip_y;
+                int x1 = std::max(cx, ax), y1 = std::max(cy, ay);
+                int x2 = std::min(cx + cw, ax + frame_box.clip_w);
+                int y2 = std::min(cy + ch, ay + frame_box.clip_h);
+                cx = x1;
+                cy = y1;
+                cw = std::max(0, x2 - x1);
+                ch = std::max(0, y2 - y1);
+            }
+            if (f.styled_w != frame_box.w || f.styled_h != frame_box.h) {
+                f.styles = compute_styles(f.doc.get(), f.sheets, frame_box.w, frame_box.h);
+                f.styled_w = frame_box.w;
+                f.styled_h = frame_box.h;
+                frame_images(f);
+            } else {
+                for (auto& entry : f.images) {
+                    if (entry.second.content.id >= 0) entry.second.content = image_ref(entry.second.content.id);
+                    if (entry.second.background.id >= 0) entry.second.background = image_ref(entry.second.background.id);
+                }
+            }
+            f.dl = layout_document(f.doc.get(), f.styles, frame_box.w, renderer, nullptr, &f.images, frame_box.h, nullptr);
+            if (settings.force_dark_pages) darken_page(f.dl);
+            f.scroll = std::clamp(f.scroll, 0, std::max(0, f.dl.height - frame_box.h));
+            f.x = frame_box.x;
+            f.y = frame_box.y;
+            f.w = frame_box.w;
+            f.h = frame_box.h;
+            f.fixed = frame_box.fixed;
+            f.shown = true;
+
+            // Clips are relative to the command's own position.
+            auto clip_to_frame = [&](int px, int py, int& x, int& y, int& w, int& h) {
+                int ax = cx, ay = cy, aw = cw, ah = ch;
+                if (w >= 0) {
+                    int x1 = std::max(px + x, cx), y1 = std::max(py + y, cy);
+                    int x2 = std::min(px + x + w, cx + cw), y2 = std::min(py + y + h, cy + ch);
+                    ax = x1;
+                    ay = y1;
+                    aw = std::max(0, x2 - x1);
+                    ah = std::max(0, y2 - y1);
+                }
+                x = ax - px;
+                y = ay - py;
+                w = aw;
+                h = ah;
+            };
+            RectCmd bg;
+            bg.x = frame_box.x;
+            bg.y = frame_box.y;
+            bg.w = frame_box.w;
+            bg.h = frame_box.h;
+            bg.color = f.dl.background;
+            bg.layer = frame_box.layer;
+            bg.fixed = frame_box.fixed;
+            bg.clip_x = cx - bg.x;
+            bg.clip_y = cy - bg.y;
+            bg.clip_w = cw;
+            bg.clip_h = ch;
+            display_list.rects.push_back(bg);
+            for (RectCmd r : f.dl.rects) {
+                int dx = frame_box.x, dy = frame_box.y - (r.fixed ? 0 : f.scroll);
+                r.x += dx;
+                r.y += dy;
+                r.tile_x += dx;
+                r.tile_y += dy;
+                clip_to_frame(r.x, r.y, r.clip_x, r.clip_y, r.clip_w, r.clip_h);
+                r.fixed = frame_box.fixed;
+                r.layer += frame_box.layer;
+                r.node = nullptr;
+                display_list.rects.push_back(r);
+            }
+            for (TextRun t : f.dl.texts) {
+                int dx = frame_box.x, dy = frame_box.y - (t.fixed ? 0 : f.scroll);
+                t.x += dx;
+                t.y += dy;
+                clip_to_frame(t.x, t.y, t.clip_x, t.clip_y, t.clip_w, t.clip_h);
+                t.fixed = frame_box.fixed;
+                t.layer += frame_box.layer;
+                t.node = nullptr;
+                if (!t.href.empty()) {
+                    Url target;
+                    std::string err;
+                    t.href = resolve_url(f.url, t.href, target, err) && (target.scheme == "http" || target.scheme == "https")
+                                 ? target.to_string()
+                                 : std::string();
+                }
+                display_list.texts.push_back(t);
+            }
+        }
+    }
+
+    // For --screenshot: lets the iframes finish loading.
+    void wait_for_frames(int timeout_ms) {
+        Uint32 until = SDL_GetTicks() + (Uint32)timeout_ms;
+        while (SDL_GetTicks() < until) {
+            bool pending = false;
+            for (auto& kv : frames) pending = pending || kv.second.job;
+            if (poll_frames()) relayout();
+            if (!pending) break;
+            SDL_Delay(20);
+        }
+    }
+
+    bool scroll_frame_at(int x, int view_y, int doc_y, int delta) {
+        for (auto& kv : frames) {
+            Frame& f = kv.second;
+            if (!f.shown) continue;
+            int y = f.fixed ? view_y : doc_y;
+            if (x < f.x || x >= f.x + f.w || y < f.y || y >= f.y + f.h) continue;
+            int next = std::clamp(f.scroll + delta, 0, std::max(0, f.dl.height - f.h));
+            if (next == f.scroll) return false;
+            f.scroll = next;
+            relayout();
+            return true;
+        }
+        return false;
+    }
+
+
+    // ---- Passwords: offered for saving after a login form is sent, filled in on the next visit.
+
+    static std::string origin_of(const Url& url) {
+        bool usual = (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80);
+        return url.scheme + "://" + url.host + (usual ? "" : ":" + std::to_string(url.port));
+    }
+
+    static bool is_username_field(const Node* n) {
+        if (n->type != NodeType::Element || n->tag != "input") return false;
+        std::string type = lower(n->attr("type"));
+        return type.empty() || type == "text" || type == "email" || type == "tel";
+    }
+
+    static bool is_password_field(const Node* n) {
+        return n->type == NodeType::Element && n->tag == "input" && lower(n->attr("type")) == "password";
+    }
+
+    static void inputs_in(const Node* n, std::vector<const Node*>& out) {
+        if (n->type == NodeType::Element && n->tag == "input") out.push_back(n);
+        for (const auto& c : n->children) inputs_in(c.get(), out);
+    }
+
+    // The username and password a form is about to send, if it is a login form.
+    void capture_login(const Node* form) {
+        if (current.scheme != "http" && current.scheme != "https") return;
+        std::vector<const Node*> inputs;
+        inputs_in(form, inputs);
+        for (size_t i = 0; i < inputs.size(); i++) {
+            if (!is_password_field(inputs[i]) || control_value(inputs[i]).empty()) continue;
+            std::string user;
+            for (size_t j = i; j-- > 0;) {
+                if (is_username_field(inputs[j]) && !control_value(inputs[j]).empty()) {
+                    user = control_value(inputs[j]);
+                    break;
+                }
+            }
+            pending_login = SavedLogin{origin_of(current), user, control_value(inputs[i]), false};
+            has_pending_login = true;
+            return;
+        }
+    }
+
+    void offer_save_login() {
+        if (!has_pending_login) return;
+        has_pending_login = false;
+        SavedLogin login = pending_login;
+        pending_login = SavedLogin{};
+        if (!PasswordStore::supported() || private_mode() || !settings.offer_passwords) return;
+        if (passwords.is_never(login.origin) || passwords.has(login.origin, login.username, login.password)) return;
+        login_offer = login;
+        int win_w = 0, win_h = 0;
+        renderer.window_size(win_w, win_h);
+        std::string who = login.username.empty() ? login.origin : login.username + " on " + login.origin;
+        std::vector<PopupItem> items;
+        PopupItem title{"Save the password for " + cut_utf8(who, 48) + "?", PopupAction::None, ""};
+        title.enabled = false;
+        items.push_back(title);
+        items.push_back(PopupItem{"Save password", PopupAction::SavePassword, ""});
+        items.push_back(PopupItem{"Never for this site", PopupAction::NeverPassword, ""});
+        items.push_back(PopupItem{"Not now", PopupAction::None, ""});
+        open_popup(std::max(0, win_w - 380), kToolbarHeight + 2, std::move(items), nullptr, false, 360, kToolbarHeight + 2);
+        needs_paint = true;
+    }
+
+    // Fills a saved login into the page's login form. Waits for the form if scripts add it later.
+    void autofill_login() {
+        if (autofilled || !document || (current.scheme != "http" && current.scheme != "https")) return;
+        std::vector<const SavedLogin*> saved = passwords.for_origin(origin_of(current));
+        if (saved.empty()) {
+            autofilled = true;
+            return;
+        }
+        std::vector<const Node*> inputs;
+        inputs_in(document.get(), inputs);
+        bool filled = false;
+        for (size_t i = 0; i < inputs.size(); i++) {
+            const Node* pw = inputs[i];
+            if (!is_password_field(pw) || lower(pw->attr("autocomplete")) == "new-password") continue;
+            if (!control_value(pw).empty()) continue;
+            const Node* user = nullptr;
+            for (size_t j = i; j-- > 0;) {
+                if (is_username_field(inputs[j])) {
+                    user = inputs[j];
+                    break;
+                }
+            }
+            const SavedLogin* login = saved[0];
+            if (user && !control_value(user).empty()) {
+                for (const SavedLogin* s : saved) {
+                    if (s->username == control_value(user)) login = s;
+                }
+            }
+            if (user && control_value(user).empty() && !login->username.empty()) {
+                editable(user)->attrs["value"] = login->username;
+                js.fire(user, "input", true, false);
+                js.fire(user, "change", true, false);
+            }
+            editable(pw)->attrs["value"] = login->password;
+            js.fire(pw, "input", true, false);
+            js.fire(pw, "change", true, false);
+            filled = true;
+        }
+        if (filled) {
+            autofilled = true;
+            std::printf("passwords: filled in the saved login for %s\n", origin_of(current).c_str());
+            styled_width = -1;
+        }
+    }
+
+    std::string passwords_page() const {
+        std::string html = std::string("<html><head><title>Passwords</title>") + kPageStyle +
+                           "</head><body><h1>Saved passwords</h1>";
+        if (!PasswordStore::supported()) {
+            return html + "<p class=\"muted\">Saving passwords needs Windows, where Vasco encrypts them with your "
+                          "Windows account.</p></body></html>";
+        }
+        html += "<p class=\"muted\">Encrypted with your Windows account (DPAPI) in " +
+                escape_html(profile_path("passwords.dat")) + ".</p>";
+        bool any = false, any_never = false;
+        const auto& all = passwords.all();
+        for (size_t i = 0; i < all.size(); i++) {
+            if (all[i].never) {
+                any_never = true;
+                continue;
+            }
+            any = true;
+            html += "<div class=\"row\"><b>" + escape_html(all[i].origin) + "</b>" + kDot +
+                    escape_html(all[i].username.empty() ? std::string("(no username)") : all[i].username) + kDot +
+                    std::string(all[i].password.size() > 12 ? 12 : all[i].password.size(), '*') + kDot +
+                    "<a class=\"muted\" href=\"about:passwords?remove=" + std::to_string(i) + "\">remove</a></div>";
+        }
+        if (!any) html += "<p class=\"muted\">No passwords are saved yet. Vasco offers to save one when you sign in to a site.</p>";
+        if (any_never) {
+            html += "<h2>Never saved</h2>";
+            for (size_t i = 0; i < all.size(); i++) {
+                if (!all[i].never) continue;
+                html += "<div class=\"row\">" + escape_html(all[i].origin) + kDot +
+                        "<a class=\"muted\" href=\"about:passwords?remove=" + std::to_string(i) + "\">remove</a></div>";
+            }
+        }
+        if (!all.empty()) html += "<p><a href=\"about:passwords?clear=1\">Remove all</a></p>";
+        return html + "</body></html>";
+    }
+
+    // Hands a canvas's pixels to the image store when they changed since the last time.
+    int push_canvas(const Node* node, CanvasSurface* c) {
+        auto it = canvas_uploads.find(node);
+        if (it != canvas_uploads.end() && it->second.second == c->version()) return it->second.first;
+        char key[48];
+        std::snprintf(key, sizeof(key), "canvas:%p", (const void*)node);
+        int id = images.put_pixels(key, c->pixels().data(), c->width(), c->height());
+        canvas_uploads[node] = {id, c->version()};
+        return id;
+    }
+
+    void upload_canvases() {
+        for (const Node* n : canvas::take_dirty()) {
+            auto it = image_map.find(n);
+            CanvasSurface* c = canvas::get(n, false);
+            if (it == image_map.end() || !c) continue;
+            it->second.content = image_ref(push_canvas(n, c));
+            needs_paint = true;
+        }
+    }
+
+    // load / error for images made with new Image() that are not in the document.
+    void poll_loose_images() {
+        if (loose_images.empty()) return;
+        std::vector<std::pair<const Node*, bool>> events;
+        for (auto it = loose_images.begin(); it != loose_images.end();) {
+            ImageStore::Info info = images.info(it->second);
+            if (it->second >= 0 && !info.ready && !info.failed) {
+                ++it;
+                continue;
+            }
+            events.emplace_back(it->first, it->second >= 0 && info.ready);
+            it = loose_images.erase(it);
+        }
+        for (const auto& e : events) js.fire(e.first, e.second ? "load" : "error", false, false);
+        if (!events.empty()) after_js();
     }
 
     int request_image(const std::string& raw) {
@@ -1750,6 +2684,7 @@ struct Browser : LayoutBridge {
         if (!document) return;
         if (favicon == -2) request_favicon();
         std::unordered_set<const Node*> media_nodes;
+        std::vector<const Node*> frame_nodes;
         std::vector<const Node*> stack{document.get()};
         while (!stack.empty()) {
             const Node* node = stack.back();
@@ -1768,6 +2703,26 @@ struct Browser : LayoutBridge {
                     std::string markup;
                     svg_markup(node, hex_color(s.color), markup, 0);
                     entry.content = image_ref(images.request_svg(markup));
+                    any = true;
+                    descend = false;
+                } else if (node->tag == "iframe") {
+                    if (iframe_placeholder < 0 || !images.info(iframe_placeholder).ready) {
+                        iframe_placeholder = images.put_pixels("iframe:placeholder", nullptr, 300, 150);
+                    }
+                    entry.content = image_ref(iframe_placeholder);
+                    frame_nodes.push_back(node);
+                    any = true;
+                    descend = false;
+                } else if (node->tag == "canvas") {
+                    CanvasSurface* c = canvas::get(node, true);
+                    auto attr = [&](const char* name, int fallback) {
+                        const std::string& v = node->attr(name);
+                        int n = v.empty() ? fallback : std::atoi(v.c_str());
+                        return n >= 0 ? n : fallback;
+                    };
+                    int aw = attr("width", 300), ah = attr("height", 150);
+                    if (c->width() != aw || c->height() != ah) c->resize(aw, ah);
+                    entry.content = image_ref(push_canvas(node, c));
                     any = true;
                     descend = false;
                 } else if (node->tag == "video" || node->tag == "audio") {
@@ -1802,10 +2757,12 @@ struct Browser : LayoutBridge {
             for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) stack.push_back(it->get());
         }
         media.sweep(media_nodes);
+        update_frames(frame_nodes);
         show_favicon();
     }
 
     void refresh_image_refs() {
+        invalidate_page_cache();
         for (auto& entry : image_map) {
             if (entry.second.content.id >= 0) entry.second.content = image_ref(entry.second.content.id);
             if (entry.second.background.id >= 0) entry.second.background = image_ref(entry.second.background.id);
@@ -1832,6 +2789,7 @@ struct Browser : LayoutBridge {
     // Decodes finished: fire load / error on <img>, then lay out with the real sizes.
     void images_arrived() {
         images.collect();
+        poll_loose_images();
         std::vector<int> done = images.take_finished();
         if (done.empty()) return;
         std::vector<std::pair<const Node*, bool>> events;
@@ -1856,6 +2814,13 @@ struct Browser : LayoutBridge {
         renderer.set_media(&media);
         js.set_media(&media);
         js.set_layout(this);
+        js.set_console([this](const std::string& level, const std::string& text) {
+            console_entries.emplace_back(level, text);
+            if (console_entries.size() > 1000) {
+                console_entries.pop_front();
+                console_dropped++;
+            }
+        });
     }
 
     void start_extensions() {
@@ -1926,7 +2891,7 @@ struct Browser : LayoutBridge {
             SDL_StopTextInput();
         }
         update_title();
-        styled_width = styled_height = -1;
+        queue_dom_restyle(sheets_changed);
         relayout();
         flushing_for_js = false;
         js_flush_spent += (double)(SDL_GetPerformanceCounter() - started) * 1000.0 / (double)SDL_GetPerformanceFrequency();
@@ -1969,15 +2934,31 @@ struct Browser : LayoutBridge {
             b.w = right - b.x;
             b.h = bottom - b.y;
         };
+        // A turned box reports the upright rectangle around it, as getBoundingClientRect does.
+        auto turned = [](int& x, int& y, int& w, int& h, float angle) {
+            if (angle == 0) return;
+            double rad = angle * 3.14159265358979323846 / 180.0;
+            double c = std::fabs(std::cos(rad)), sn = std::fabs(std::sin(rad));
+            int nw = (int)std::lround(w * c + h * sn);
+            int nh = (int)std::lround(w * sn + h * c);
+            x += (w - nw) / 2;
+            y += (h - nh) / 2;
+            w = nw;
+            h = nh;
+        };
         for (const RectCmd& r : display_list.rects) {
             if (!r.node) continue;
             bool pseudo = r.node->type == NodeType::Element && r.node->tag.compare(0, 2, "::") == 0;
-            add(real_node(r.node), r.x, r.y, r.w, r.h, r.fixed, r.marker && !pseudo);
+            int x = r.x, y = r.y, w = r.w, h = r.h;
+            turned(x, y, w, h, r.angle);
+            add(real_node(r.node), x, y, w, h, r.fixed, r.marker && !pseudo);
         }
         for (const TextRun& t : display_list.texts) {
             const Node* node = real_node(t.node);
             if (node && node->type != NodeType::Element) node = node->parent;
-            add(node, t.x, t.y, t.w, t.h, t.fixed, false);
+            int x = t.x, y = t.y, w = t.w, h = t.h;
+            turned(x, y, w, h, t.angle);
+            add(node, x, y, w, h, t.fixed, false);
         }
         for (const WidgetBox& wb : display_list.widgets) add(real_node(wb.node), wb.x, wb.y, wb.w, wb.h, wb.fixed, false);
         std::vector<std::pair<const Node*, LayoutBox>> loose;
@@ -2083,6 +3064,27 @@ struct Browser : LayoutBridge {
             case FlexAlign::Auto: return "auto";
             default: return "normal";
         }
+    }
+
+    // The computed value of transform, as the matrix() browsers report.
+    static std::string transform_matrix(const ComputedStyle& s, int bw, int bh) {
+        const Transform& t = s.transform;
+        const Transform& u = s.individual;
+        if (t.none && u.none) return "none";
+        double sx = t.scale_x * u.scale_x, sy = t.scale_y * u.scale_y;
+        double rad = (t.rotate_deg + u.rotate_deg) * 3.14159265358979323846 / 180.0;
+        double tx = t.translate_x.resolve(bw) + u.translate_x.resolve(bw) + t.translate_x_of_h * bh / 100.0;
+        double ty = t.translate_y.resolve(bh) + u.translate_y.resolve(bh) + t.translate_y_of_w * bw / 100.0;
+        double m[6] = {sx * std::cos(rad), sx * std::sin(rad), -sy * std::sin(rad), sy * std::cos(rad), tx, ty};
+        std::string out = "matrix(";
+        for (int i = 0; i < 6; i++) {
+            double v = std::fabs(m[i]) < 1e-9 ? 0.0 : m[i];
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.6g", v);
+            if (i) out += ", ";
+            out += buf;
+        }
+        return out + ")";
     }
 
     bool layout_style(const Node* node, std::vector<std::pair<std::string, std::string>>& out) override {
@@ -2193,7 +3195,8 @@ struct Browser : LayoutBridge {
         add("max-height", len(s.max_height, "none"));
         add("min-width", "0px");
         add("min-height", "0px");
-        add("transform", "none");
+        add("transform", transform_matrix(s, own != js_boxes.end() ? own->second.w : 0,
+                                          own != js_boxes.end() ? own->second.h : 0));
         add("pointer-events", "auto");
         add("direction", "ltr");
         add("writing-mode", "horizontal-tb");
@@ -2219,18 +3222,55 @@ struct Browser : LayoutBridge {
 
     int layout_generation_id() override { return layout_generation; }
 
+    // Remembers what script changed, so relayout restyles those subtrees instead of the page.
+    void queue_dom_restyle(bool sheets_changed) {
+        std::vector<const Node*> roots;
+        bool partial = js.take_restyle_roots(roots) && !sheets_changed;
+        if (pending_restyle_all) return;
+        if (!partial) {
+            pending_restyle_all = true;
+            pending_restyle.clear();
+            return;
+        }
+        for (const Node* root : roots) {
+            if (root->type != NodeType::Element) {
+                pending_restyle_all = true;
+                pending_restyle.clear();
+                return;
+            }
+            if (std::find(pending_restyle.begin(), pending_restyle.end(), root) == pending_restyle.end()) {
+                pending_restyle.push_back(root);
+            }
+        }
+        if (pending_restyle.size() > 64) {
+            pending_restyle_all = true;
+            pending_restyle.clear();
+        }
+    }
+
     void relayout() {
         int w = 0, h = 0;
         viewport(w, h);
         js.set_viewport(w, h);
         double now = animation_clock_ms();
         std::vector<const Node*> roots;
-        bool full = w != styled_width || h != styled_height || !style_resolver.ready();
+        bool rebuild = w != styled_width || h != styled_height || !style_resolver.ready();
+        bool full = rebuild || pending_restyle_all;
         bool partial = !full && dynamic_state_matters(&roots);
         if (partial && roots.empty()) {
             full = true;
             partial = false;
         }
+        bool dom_partial = false;
+        if (!full && !pending_restyle.empty()) {
+            for (const Node* root : pending_restyle) {
+                if (is_connected(root, document.get())) roots.push_back(root);
+            }
+            dom_partial = true;
+            partial = true;
+        }
+        pending_restyle.clear();
+        pending_restyle_all = false;
         if (full || partial) {
             if (hover_node && !in_document(hover_node)) hover_node = nullptr;
             if (active_node && !in_document(active_node)) active_node = nullptr;
@@ -2238,14 +3278,17 @@ struct Browser : LayoutBridge {
             StyleMap previous;
             if (full) {
                 previous = std::move(styles);
-                style_resolver.build(stylesheets, w, h);
+                if (rebuild) {
+                    style_resolver.build(stylesheets, w, h);
+                    dynamic_selectors.build(stylesheets);
+                    dynamic_rules = !dynamic_selectors.empty();
+                }
                 styles = style_resolver.compute(document.get());
-                dynamic_selectors.build(stylesheets);
-                dynamic_rules = !dynamic_selectors.empty();
                 request_fonts();
             } else {
                 previous = styles;
-                style_resolver.restyle(roots, styles);
+                if (!roots.empty()) style_resolver.restyle(roots, styles);
+                if (dom_partial) request_fonts();
             }
             set_dynamic_state(nullptr, nullptr, nullptr);
             animator.restyled(previous, styles, now);
@@ -2264,6 +3307,8 @@ struct Browser : LayoutBridge {
         }
         display_list = layout_document(document.get(), styles, w, renderer, focused_control, &image_map, h,
                                        &box_scroll);
+        if (settings.force_dark_pages && current.scheme != "about") darken_page(display_list);
+        layout_frames();
         layout_generation++;
         if (find_bar.is_open()) refresh_find(false);
         clamp_scroll();
@@ -2500,6 +3545,7 @@ struct Browser : LayoutBridge {
         int x = to_css(mx);
         int view_y = to_css(my - kToolbarHeight);
         int doc_y = view_y + scroll;
+        if (scroll_frame_at(x, view_y, doc_y, delta)) return true;
         const ScrollBox* best = nullptr;
         for (const ScrollBox& b : display_list.scrollers) {
             int y = b.fixed ? view_y : doc_y;
@@ -2631,6 +3677,7 @@ struct Browser : LayoutBridge {
         }
         bool prevented = js.fire(form, "submit");
         if (after_js() || prevented) return;
+        capture_login(form);
         const Node* submitter = is_submit_button(control) ? control : default_button(form);
         FormSubmission submission;
         std::string err;
@@ -3133,6 +4180,12 @@ struct Browser : LayoutBridge {
                 items.push_back(PopupItem{"Copy image address", PopupAction::CopyImage, src});
             }
         }
+        int video = video_at(to_css(mx), to_css(my - kToolbarHeight) + scroll);
+        if (video >= 0 && media.info(video).has_video) {
+            PopupItem pip_item{"Picture in picture", PopupAction::PictureInPicture, std::to_string(video)};
+            pip_item.checked = media.pip_id() == video;
+            items.push_back(pip_item);
+        }
         std::string chosen = has_selection ? collapse_whitespace(selected_text()) : "";
         if (!chosen.empty()) {
             std::string shown = cut_utf8(chosen, 24);
@@ -3168,6 +4221,18 @@ struct Browser : LayoutBridge {
         Url target;
         std::string err;
         switch (item.action) {
+            case PopupAction::PictureInPicture: {
+                int id = std::atoi(item.arg.c_str());
+                if (media.pip_id() == id) {
+                    media.exit_pip();
+                } else {
+                    media.user_activated();
+                    media.enter_pip(id);
+                }
+                sync_pip();
+                tick_media();
+                break;
+            }
             case PopupAction::OpenLinkTab:
             case PopupAction::OpenImageTab:
                 open_link_in_tab(item.arg, false);
@@ -3201,6 +4266,16 @@ struct Browser : LayoutBridge {
                 }
                 break;
             case PopupAction::ChooseOption: choose_option(node, std::atoi(item.arg.c_str())); break;
+            case PopupAction::SavePassword:
+                passwords.remember(login_offer.origin, login_offer.username, login_offer.password);
+                notice = "Password saved. about:passwords lists your saved passwords.";
+                notice_until = SDL_GetTicks() + 5000;
+                login_offer = SavedLogin{};
+                break;
+            case PopupAction::NeverPassword:
+                passwords.never(login_offer.origin);
+                login_offer = SavedLogin{};
+                break;
             case PopupAction::None: break;
         }
         needs_paint = true;
@@ -3221,12 +4296,12 @@ struct Browser : LayoutBridge {
             r.color = color;
             dl.rects.push_back(r);
         };
-        fill(popup.x + 2, popup.y + 3, popup.w, h, 0xCFCFCF);
-        fill(popup.x, popup.y, popup.w, h, 0xFFFFFF);
-        fill(popup.x, popup.y, popup.w, 1, 0xB4B4B4);
-        fill(popup.x, popup.y + h - 1, popup.w, 1, 0xB4B4B4);
-        fill(popup.x, popup.y, 1, h, 0xB4B4B4);
-        fill(popup.x + popup.w - 1, popup.y, 1, h, 0xB4B4B4);
+        fill(popup.x + 2, popup.y + 3, popup.w, h, ui_color(0xCFCFCF));
+        fill(popup.x, popup.y, popup.w, h, ui_color(0xFFFFFF));
+        fill(popup.x, popup.y, popup.w, 1, ui_color(0xB4B4B4));
+        fill(popup.x, popup.y + h - 1, popup.w, 1, ui_color(0xB4B4B4));
+        fill(popup.x, popup.y, 1, h, ui_color(0xB4B4B4));
+        fill(popup.x + popup.w - 1, popup.y, 1, h, ui_color(0xB4B4B4));
         int line_h = renderer.line_height(font);
         int y = popup.y + 4;
         int end = std::min((int)popup.items.size(), popup.first + popup.visible);
@@ -3234,20 +4309,20 @@ struct Browser : LayoutBridge {
             const PopupItem& item = popup.items[i];
             int rh = popup_row_height(item);
             if (item.label.empty()) {
-                fill(popup.x + 8, y + rh / 2, popup.w - 16, 1, 0xE0E0E0);
+                fill(popup.x + 8, y + rh / 2, popup.w - 16, 1, ui_color(0xE0E0E0));
                 y += rh;
                 continue;
             }
             if (i == popup.hover && item.enabled) {
-                fill(popup.x + 1, y, popup.w - 2, rh, popup.is_select ? 0xD2E3FC : 0xEDEDED);
+                fill(popup.x + 1, y, popup.w - 2, rh, ui_color(popup.is_select ? 0xD2E3FC : 0xEDEDED));
             } else if (item.checked) {
-                fill(popup.x + 1, y, popup.w - 2, rh, 0xE8F0FE);
+                fill(popup.x + 1, y, popup.w - 2, rh, ui_color(0xE8F0FE));
             }
             TextRun run;
             run.font = font;
             run.font.bold = item.checked;
             run.text = fit_label(item.label, popup.w - 32, run.font);
-            run.color = item.enabled ? 0x1A1A1A : 0xA8A8A8;
+            run.color = ui_color(item.enabled ? 0x1A1A1A : 0xA8A8A8);
             run.x = popup.x + 14;
             run.y = y + (rh - line_h) / 2;
             run.w = renderer.measure(run.text, run.font);
@@ -3260,7 +4335,7 @@ struct Browser : LayoutBridge {
             int track = h - 8;
             int thumb = std::max(16, track * popup.visible / n);
             int top = popup.y + 4 + (track - thumb) * popup.first / std::max(1, n - popup.visible);
-            fill(popup.x + popup.w - 7, top, 4, thumb, 0xB0B0B0);
+            fill(popup.x + popup.w - 7, top, 4, thumb, ui_color(0xB0B0B0));
         }
         return dl;
     }
@@ -3393,10 +4468,15 @@ struct Browser : LayoutBridge {
         }
         media.clear();
         js.reset();
+        canvas::clear();
+        canvas_uploads.clear();
+        loose_images.clear();
+        frames.clear();
         animator.reset();
         document.reset();
         styles.clear();
         display_list = DisplayList{};
+        invalidate_page_cache();
         image_map.clear();
         hover_node = active_node = nullptr;
         styled_hover = styled_active = styled_focus = nullptr;
@@ -3591,6 +4671,454 @@ struct Browser : LayoutBridge {
         needs_paint = true;
     }
 
+    // One line per node for the DevTools element tree: elements with their attributes, text
+    // trimmed, and script or style bodies replaced by their length.
+    static void dom_outline(const Node* n, int depth, std::string& out, size_t& count) {
+        if (count >= 20000) return;
+        std::string pad((size_t)depth * 2, ' ');
+        auto clip = [](std::string s, size_t max) {
+            if (s.size() > max) s = s.substr(0, max) + "...";
+            return s;
+        };
+        if (n->type == NodeType::Text) {
+            std::string t = collapse_whitespace(n->text);
+            if (t.empty() || t == " ") return;
+            count++;
+            out += pad + "<span class=\"text\">\"" + escape_html(clip(t, 120)) + "\"</span>\n";
+            return;
+        }
+        if (n->type == NodeType::Element) {
+            count++;
+            if (n->tag == "vasco-shadow-root") {
+                out += pad + "<span class=\"muted\">#shadow-root</span>\n";
+            } else {
+                out += pad + "<span class=\"tag\">&lt;" + escape_html(n->tag) + "</span>";
+                for (const auto& a : n->attrs) {
+                    out += " <span class=\"attr\">" + escape_html(a.first) + "</span>";
+                    if (!a.second.empty()) out += "=\"<span class=\"val\">" + escape_html(clip(a.second, 80)) + "</span>\"";
+                }
+                out += "<span class=\"tag\">&gt;</span>";
+                if (n->tag == "script" || n->tag == "style") {
+                    size_t size = 0;
+                    for (const auto& c : n->children) size += c->text.size();
+                    if (size > 0) out += " <span class=\"muted\">(" + std::to_string(size) + " characters)</span>";
+                    out += "\n";
+                    return;
+                }
+                out += "\n";
+            }
+        }
+        for (const auto& c : n->children) dom_outline(c.get(), n->type == NodeType::Document ? depth : depth + 1, out, count);
+    }
+
+    // F12: a snapshot of this page for debugging, opened in a new tab: what its scripts logged,
+    // their errors, and the element tree as it is now (after the scripts changed it).
+    void open_devtools() {
+        if (!has_page || !document) return;
+        chrome.close_menu();
+        std::string address = current.to_string();
+        int errors = 0, warnings = 0;
+        for (const auto& e : console_entries) {
+            if (e.first == "error") errors++;
+            else if (e.first == "warn") warnings++;
+        }
+        size_t nodes = 0;
+        std::string tree;
+        dom_outline(document.get(), 0, tree, nodes);
+        std::string html = std::string("<html><head><title>DevTools: ") +
+                           escape_html(page_title.empty() ? address : page_title) + "</title>" + kPageStyle +
+                           "<style>body{max-width:1100px}pre{font-size:13px;line-height:1.45;overflow:auto}"
+                           ".tag{color:#881280}.attr{color:#994500}.val{color:#1a1aa6}.text{color:#333}"
+                           ".error td{color:#c5221f}.warn td{color:#b06000}td{vertical-align:top;font-size:13px}"
+                           "table{border-collapse:collapse;width:100%}tr{border-bottom:1px solid #eee}</style></head><body>";
+        html += "<h1>DevTools</h1><p class=\"muted\">" + escape_html(address) + "</p>";
+        html += "<p>" + std::to_string(nodes) + " nodes" + kDot + std::to_string(stylesheets.size()) + " stylesheets" + kDot +
+                format_bytes((long long)page_source.size()) + " of HTML" + kDot + std::to_string(errors) + " errors" + kDot +
+                std::to_string(warnings) + " warnings</p>";
+        html += "<h2>Console</h2>";
+        if (console_entries.empty()) {
+            html += "<p class=\"muted\">Nothing was logged.</p>";
+        } else {
+            if (console_dropped > 0) {
+                html += "<p class=\"muted\">" + std::to_string(console_dropped) + " older messages were dropped.</p>";
+            }
+            html += "<table>";
+            for (const auto& e : console_entries) {
+                html += "<tr class=\"" + escape_html(e.first) + "\"><td><b>" + escape_html(e.first) + "</b></td><td><pre>" +
+                        escape_html(e.second) + "</pre></td></tr>";
+            }
+            html += "</table>";
+        }
+        html += "<h2>Elements</h2><pre>" + tree + "</pre></body></html>";
+        devtools_html = html;
+        save_tab();
+        tabs.push_back(TabState{});
+        active_tab = (int)tabs.size() - 1;
+        if (find_bar.is_open()) close_find();
+        stop_loading();
+        blank_page();
+        history.clear();
+        forward_history.clear();
+        has_page = false;
+        show(html, about_url("devtools"), false);
+        chrome.set_can_go_back(false);
+        chrome.set_can_go_forward(false);
+        after_js();
+        needs_paint = true;
+    }
+
+    // ---- Dark theme.
+
+    void apply_theme() {
+        g_dark_ui = settings.dark_ui;
+        set_chrome_dark(settings.dark_ui);
+        set_findbar_dark(settings.dark_ui);
+        set_prefers_dark_scheme(settings.dark_ui);
+        styled_width = -1;
+        needs_paint = true;
+    }
+
+    // ---- Downloads: kept in downloads.tsv in the profile, one "time, size, url, path" line each.
+
+    void load_downloads() {
+        std::ifstream in(profile_path("downloads.tsv"), std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            size_t a = line.find('\t');
+            size_t b = a == std::string::npos ? a : line.find('\t', a + 1);
+            size_t c = b == std::string::npos ? b : line.find('\t', b + 1);
+            if (c == std::string::npos) continue;
+            DownloadEntry e;
+            e.time = std::atoll(line.substr(0, a).c_str());
+            e.size = std::atoll(line.substr(a + 1, b - a - 1).c_str());
+            e.url = line.substr(b + 1, c - b - 1);
+            e.path = line.substr(c + 1);
+            downloads.push_back(e);
+        }
+        if (downloads.size() > 500) downloads.erase(downloads.begin(), downloads.end() - 500);
+    }
+
+    void save_downloads() {
+        if (private_mode()) return;
+        std::string path = profile_path("downloads.tsv");
+        if (path.empty()) return;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        for (const DownloadEntry& e : downloads) {
+            out << e.time << '\t' << e.size << '\t' << e.url << '\t' << e.path << '\n';
+        }
+    }
+
+    void save_download(const HttpResponse& response, const Url& url, bool push_history) {
+        std::string path = unique_path(downloads_dir(), download_name(response, url));
+        bool saved = false;
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            if (out) {
+                out.write(response.body.data(), (std::streamsize)response.body.size());
+                saved = (bool)out;
+            }
+        }
+        if (!saved) {
+            std::printf("could not save the download to %s\n", path.c_str());
+            show(error_page("Could not save the download to " + path, url.to_string()), url, push_history);
+            return;
+        }
+        DownloadEntry entry;
+        entry.path = path;
+        entry.url = url.to_string();
+        entry.size = (long long)response.body.size();
+        entry.time = (long long)std::time(nullptr);
+        downloads.push_back(entry);
+        save_downloads();
+        std::printf("downloaded %s (%s)\n", path.c_str(), format_bytes(entry.size).c_str());
+        std::string name = path.substr(path.find_last_of("\\/") + 1);
+        notice = "Downloaded " + name + " (" + format_bytes(entry.size) + ").  Ctrl+J shows your downloads.";
+        notice_until = SDL_GetTicks() + 8000;
+        if (has_page) {
+            chrome.set_url(current.to_string());
+            needs_paint = true;
+        } else {
+            show(downloads_page(), about_url("downloads"), push_history);
+            trusted_page = true;
+        }
+    }
+
+    std::string downloads_page() const {
+        std::string html = std::string("<html><head><title>Downloads</title>") + kPageStyle +
+                           "</head><body><h1>Downloads</h1>";
+        if (downloads.empty()) {
+            html += "<p class=\"muted\">Files you download will show up here. They are saved in " +
+                    escape_html(downloads_dir()) + ".</p></body></html>";
+            return html;
+        }
+        html += "<p><a href=\"about:downloads?clear=1\">Clear the list</a> <span class=\"muted\">(the files stay)</span></p>";
+        for (int i = (int)downloads.size() - 1; i >= 0; i--) {
+            const DownloadEntry& e = downloads[i];
+            std::string name = e.path.substr(e.path.find_last_of("\\/") + 1);
+            std::time_t when = (std::time_t)e.time;
+            char date[64];
+            std::strftime(date, sizeof(date), "%d %b %Y, %H:%M", std::localtime(&when));
+            Url from;
+            std::string err;
+            std::string host = parse_url(e.url, from, err) ? from.host : e.url;
+            std::string n = std::to_string(i);
+            html += "<div class=\"row\"><b>" + escape_html(name) + "</b><br><span class=\"muted\">" +
+                    format_bytes(e.size) + kDot + date + kDot + escape_html(host) + "</span><br>";
+            if (file_exists(e.path)) {
+                html += "<a href=\"about:downloads?open=" + n + "\">Open</a>" + kDot +
+                        "<a href=\"about:downloads?reveal=" + n + "\">Show in folder</a>";
+            } else {
+                html += "<span class=\"muted\">Deleted</span>";
+            }
+            html += kDot + std::string("<a class=\"muted\" href=\"about:downloads?remove=") + n + "\">remove</a></div>";
+        }
+        return html + "</body></html>";
+    }
+
+    void download_action(const std::string& path) {
+        if (query_param(path, "clear") == "1") {
+            downloads.clear();
+            save_downloads();
+            return;
+        }
+        for (const char* action : {"open", "reveal", "remove"}) {
+            std::string value = query_param(path, action);
+            if (value.empty()) continue;
+            int i = std::atoi(value.c_str());
+            if (i < 0 || i >= (int)downloads.size()) return;
+            if (std::string(action) == "remove") {
+                downloads.erase(downloads.begin() + i);
+                save_downloads();
+            } else if (file_exists(downloads[i].path)) {
+                open_path(downloads[i].path, std::string(action) == "reveal");
+            }
+            return;
+        }
+    }
+
+    // ---- Session restore: the open tabs go to session.txt whenever they change, and are read
+    // back at the next start.
+
+    std::string session_text() {
+        std::string text = "active\t" + std::to_string(active_tab) + "\n";
+        for (int i = 0; i < (int)tabs.size(); i++) {
+            std::string address;
+            if (i == active_tab) {
+                if (nav.job && !nav.job->post) address = nav.url.to_string();
+                else if (has_page) address = current.to_string();
+            } else if (tabs[i].has_pending) {
+                address = tabs[i].pending.to_string();
+            } else if (tabs[i].has_page) {
+                address = tabs[i].current.to_string();
+            }
+            if (address.rfind("data:", 0) == 0 || address.size() > 4096) address.clear();
+            text += "tab\t" + address + "\n";
+        }
+        return text;
+    }
+
+    void save_session_if_changed() {
+        if (private_mode()) return;
+        std::string text = session_text();
+        if (text == session_written) return;
+        std::string path = profile_path("session.txt");
+        if (path.empty()) return;
+        {
+            std::ofstream out(path + ".tmp", std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            out << text;
+            if (!out) return;
+        }
+        std::remove(path.c_str());
+        std::rename((path + ".tmp").c_str(), path.c_str());
+        session_written = text;
+    }
+
+    bool restore_session() {
+        std::ifstream in(profile_path("session.txt"), std::ios::binary);
+        if (!in) return false;
+        std::vector<TabState> restored;
+        int active = 0, chosen = 0, index = 0;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("active\t", 0) == 0) {
+                active = std::atoi(line.c_str() + 7);
+            } else if (line.rfind("tab\t", 0) == 0) {
+                Url url;
+                std::string err;
+                if (line.size() > 4 && parse_url(line.substr(4), url, err)) {
+                    if (index == active) chosen = (int)restored.size();
+                    TabState tab;
+                    tab.pending = url;
+                    tab.has_pending = true;
+                    restored.push_back(tab);
+                }
+                index++;
+            }
+        }
+        if (restored.empty()) return false;
+        tabs = restored;
+        active_tab = chosen;
+        restore_tab();
+        std::printf("restored %zu tabs from the last session\n", restored.size());
+        return true;
+    }
+
+    // ---- Reader view: the page's main text, images and headings on a plain page.
+
+    static bool reader_skip(const Node* n) {
+        static const char* const tags[] = {"script", "style", "noscript", "nav", "aside", "footer", "form",
+                                           "button", "input", "select", "textarea", "iframe", "svg", "canvas",
+                                           "template", "dialog", "menu", "object", "embed", "video", "audio"};
+        for (const char* t : tags) {
+            if (n->tag == t) return true;
+        }
+        if (n->attr("aria-hidden") == "true" || n->attrs.count("hidden")) return true;
+        std::string hint = lower(n->attr("class") + " " + n->attr("id") + " " + n->attr("role"));
+        for (const char* word : {"comment", "share", "social", "related", "sidebar", "promo", "newsletter",
+                                 "advert", "cookie", "breadcrumb", "subscribe", "navigation"}) {
+            if (hint.find(word) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    static size_t reader_text_length(const Node* n) {
+        if (n->type == NodeType::Text) return collapse_whitespace(n->text).size();
+        if (n->type == NodeType::Element && reader_skip(n)) return 0;
+        size_t total = 0;
+        for (const auto& c : n->children) total += reader_text_length(c.get());
+        return total;
+    }
+
+    // Readability's idea in short: the element whose own paragraphs hold the most text.
+    static void reader_best(const Node* n, const Node*& best, double& best_score) {
+        if (n->type != NodeType::Element && n->type != NodeType::Document) return;
+        if (n->type == NodeType::Element && reader_skip(n)) return;
+        double score = 0;
+        for (const auto& c : n->children) {
+            if (c->type != NodeType::Element) continue;
+            if (c->tag == "p" || c->tag == "pre" || c->tag == "blockquote") {
+                size_t length = reader_text_length(c.get());
+                if (length >= 25) score += (double)length;
+            }
+        }
+        if (n->tag == "article" || n->tag == "main" || n->attr("itemprop") == "articleBody") score *= 1.3;
+        if (score > best_score) {
+            best_score = score;
+            best = n;
+        }
+        for (const auto& c : n->children) reader_best(c.get(), best, best_score);
+    }
+
+    // Only http and https links survive, so nothing in an article can reach about: pages.
+    std::string reader_link(const std::string& href) const {
+        Url target;
+        std::string err;
+        if (href.empty() || !resolve_url(current, href, target, err)) return "";
+        if (target.scheme != "http" && target.scheme != "https") return "";
+        return target.to_string();
+    }
+
+    void reader_emit(const Node* n, std::string& out, bool pre, int depth) const {
+        if (depth > 80) return;
+        if (n->type == NodeType::Text) {
+            out += escape_html(pre ? n->text : collapse_whitespace(n->text));
+            return;
+        }
+        if (n->type != NodeType::Element) return;
+        if (reader_skip(n)) return;
+        const std::string& t = n->tag;
+        if (t == "img") {
+            std::string src = reader_link(pick_image_source(n));
+            if (!src.empty()) {
+                out += "<img src=\"" + escape_html(src) + "\" alt=\"" + escape_html(n->attr("alt")) + "\">";
+            }
+            return;
+        }
+        if (t == "br" || t == "hr") {
+            out += "<" + t + ">";
+            return;
+        }
+        static const char* const kept[] = {"p", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote",
+                                           "pre", "code", "em", "i", "strong", "b", "figure", "figcaption",
+                                           "table", "thead", "tbody", "tr", "td", "th", "dl", "dt", "dd", "sub",
+                                           "sup", "small", "mark", "s", "del", "ins", "q", "cite", "abbr"};
+        std::string open, close;
+        if (t == "h1") {
+            open = "<h2>";
+            close = "</h2>";
+        } else if (t == "a") {
+            std::string href = reader_link(n->attr("href"));
+            if (!href.empty()) {
+                open = "<a href=\"" + escape_html(href) + "\">";
+                close = "</a>";
+            }
+        } else {
+            for (const char* k : kept) {
+                if (t == k) {
+                    open = "<" + t + ">";
+                    close = "</" + t + ">";
+                    break;
+                }
+            }
+        }
+        if (open.empty() && (t == "div" || t == "section")) {
+            for (const auto& c : n->children) {
+                if (c->type == NodeType::Text && collapse_whitespace(c->text).size() > 1) {
+                    open = "<p>";
+                    close = "</p>";
+                    break;
+                }
+            }
+        }
+        out += open;
+        for (const auto& c : n->children) reader_emit(c.get(), out, pre || t == "pre", depth + 1);
+        out += close;
+    }
+
+    // F9: the article on this page, on a clean page of its own. Back returns to the page.
+    void open_reader() {
+        if (!has_page || !document || current.scheme == "about") return;
+        const Node* best = nullptr;
+        double score = 0;
+        reader_best(document.get(), best, score);
+        if (!best || score < 200) {
+            const Node* fallback = find_first(document.get(), "article");
+            if (!fallback) fallback = find_first(document.get(), "main");
+            if (fallback) best = fallback;
+        }
+        if (!best || score <= 0) {
+            notice = "Reader view found no article on this page.";
+            notice_until = SDL_GetTicks() + 4000;
+            needs_paint = true;
+            return;
+        }
+        std::string body;
+        reader_emit(best, body, false, 0);
+        std::string address = current.to_string();
+        std::string title = page_title.empty() ? current.host : page_title;
+        std::string repeated = "<h2>" + escape_html(title) + "</h2>";
+        size_t at = body.find(repeated);
+        if (at != std::string::npos && at < 300) body.erase(at, repeated.size());
+        reader_html =
+            "<html><head><title>" + escape_html(title) + "</title><style>"
+            "body{max-width:680px;margin:40px auto;padding:0 20px;font-family:Georgia,serif;font-size:20px;"
+            "line-height:1.6;color:#1f1f1f;background:#fbfaf7}h1{font-size:34px;line-height:1.2;margin-bottom:8px}"
+            "h2{font-size:26px;line-height:1.3}h3{font-size:22px}img{max-width:100%;height:auto;display:block;margin:16px auto}"
+            "pre{white-space:pre-wrap;font-size:15px;background:#f1efe9;padding:12px}code{font-size:16px}"
+            "blockquote{border-left:3px solid #ccc;margin-left:0;padding-left:16px;color:#555}"
+            "a{color:#1a5fb4}.meta{font-family:arial,sans-serif;font-size:14px;color:#6b6b6b;margin-bottom:28px}"
+            "figcaption{font-size:15px;color:#666;text-align:center}"
+            "@media (prefers-color-scheme: dark){body{background:#1c1c1e;color:#e2e2e2}a{color:#8ab4f8}"
+            "pre{background:#2a2a2d}blockquote{color:#bbb;border-color:#555}.meta,figcaption{color:#9a9a9a}}"
+            "</style></head><body><h1>" + escape_html(title) + "</h1><div class=\"meta\">" + escape_html(current.host) +
+            kDot + "<a href=\"" + escape_html(address) + "\">Original page</a></div>" + body + "</body></html>";
+        show(reader_html, about_url("reader"), true);
+        needs_paint = true;
+    }
+
     void view_source() {
         if (!has_page) return;
         std::string address = current.to_string();
@@ -3780,13 +5308,13 @@ struct Browser : LayoutBridge {
             r.color = color;
             dl.rects.push_back(r);
         };
-        fill(box.x, box.y, box.w, box.h, 0xF1F3F4);
-        fill(box.x, box.y, box.w, 1, 0xC8C8C8);
-        fill(box.x + box.w - 1, box.y, 1, box.h, 0xC8C8C8);
+        fill(box.x, box.y, box.w, box.h, ui_color(0xF1F3F4));
+        fill(box.x, box.y, box.w, 1, ui_color(0xC8C8C8));
+        fill(box.x + box.w - 1, box.y, 1, box.h, ui_color(0xC8C8C8));
         TextRun run;
         run.text = text;
         run.font = font;
-        run.color = 0x3C4043;
+        run.color = ui_color(0x3C4043);
         run.x = box.x + 8;
         run.y = box.y + 4;
         run.w = tw;
@@ -3825,6 +5353,30 @@ struct Browser : LayoutBridge {
         }
         if (name == "vasco" || name == "help") {
             html = about_page();
+            return true;
+        }
+        if (name == "passwords") {
+            if (allow_actions && query_param(url.path, "clear") == "1") passwords.clear();
+            std::string remove = query_param(url.path, "remove");
+            if (allow_actions && !remove.empty()) passwords.remove((size_t)std::atoi(remove.c_str()));
+            html = passwords_page();
+            return true;
+        }
+        if (name == "downloads") {
+            if (allow_actions && has_query) download_action(url.path);
+            html = downloads_page();
+            return true;
+        }
+        if (name == "reader") {
+            html = reader_html.empty() ? std::string("<html><head><title>Reader view</title>") + kPageStyle +
+                                             "</head><body><h1>Reader view</h1><p>Press F9 on an article to read it here.</p></body></html>"
+                                       : reader_html;
+            return true;
+        }
+        if (name == "devtools") {
+            html = devtools_html.empty() ? std::string("<html><head><title>DevTools</title>") + kPageStyle +
+                                               "</head><body><h1>DevTools</h1><p>Press F12 on a page to inspect it.</p></body></html>"
+                                         : devtools_html;
             return true;
         }
         return false;
@@ -3866,6 +5418,11 @@ struct Browser : LayoutBridge {
             settings.block_ads = query_param(path, "block_ads") == "1";
             adblock_set_enabled(settings.block_ads);
             chrome.set_show_home(settings.show_home_button);
+            settings.dark_ui = query_param(path, "dark_ui") == "1";
+            settings.force_dark_pages = query_param(path, "force_dark_pages") == "1";
+            settings.restore_session = query_param(path, "restore_session") == "1";
+            settings.offer_passwords = query_param(path, "offer_passwords") == "1";
+            apply_theme();
         }
         if (query_param(path, "clear_history") == "1") {
             settings.history.clear();
@@ -3945,6 +5502,11 @@ struct Browser : LayoutBridge {
                     open_internal("settings");
                     return true;
                 case SDLK_u: view_source(); return true;
+                case SDLK_j: open_internal("downloads"); return true;
+                case SDLK_i:
+                    if (!shift) return false;
+                    open_devtools();
+                    return true;
                 case SDLK_n:
                     if (!shift) return false;
                     launch_incognito_window();
@@ -4006,6 +5568,8 @@ struct Browser : LayoutBridge {
             case SDLK_F5: reload(); return true;
             case SDLK_F6: focus_address(); return true;
             case SDLK_F11: renderer.toggle_fullscreen(); return true;
+            case SDLK_F12: open_devtools(); return true;
+            case SDLK_F9: open_reader(); return true;
             case SDLK_ESCAPE:
                 if (nav.job && !chrome.focused()) {
                     stop();
@@ -4020,27 +5584,81 @@ struct Browser : LayoutBridge {
         }
     }
 
+    // What the cached picture of the page was drawn from; any difference means drawing it again.
+    struct PageKey {
+        uint64_t layout = 0;
+        uint64_t images = 0;
+        int scroll = 0;
+        int zoom = 0;
+        int w = 0;
+        int h = 0;
+        bool operator==(const PageKey& o) const {
+            return layout == o.layout && images == o.images && scroll == o.scroll && zoom == o.zoom && w == o.w &&
+                   h == o.h;
+        }
+    };
+    PageKey page_key;
+    bool page_cached = false;
+    uint64_t page_epoch = 0;
+
+    void invalidate_page_cache() {
+        page_epoch++;
+        page_cached = false;
+    }
+
+    // Video and animated images change without the display list changing, so those pages are
+    // drawn in full every frame.
+    bool page_is_still() {
+        if (images.next_frame_delay() >= 0) return false;
+        for (const RectCmd& r : display_list.rects) {
+            if (r.video >= 0) return false;
+        }
+        return true;
+    }
+
+    void draw_page(const Rect& page, int dy, const DisplayList* marks) {
+        renderer.fill_rect(page, display_list.background);
+        if (!marks || marks->rects.empty()) {
+            renderer.draw_list(page_list(), 0, dy, page, kToolbarHeight);
+        } else {
+            DisplayList marked = page_list();
+            marked.rects.insert(marked.rects.end(), marks->rects.begin(), marks->rects.end());
+            renderer.draw_list(marked, 0, dy, page, kToolbarHeight);
+        }
+    }
+
     void paint(const char* screenshot = nullptr) {
         int w = 0, h = 0;
         renderer.window_size(w, h);
         renderer.begin_frame();
         Rect page{0, kToolbarHeight, w, h - kToolbarHeight};
         int dy = kToolbarHeight - (int)std::lround(scroll * zoom / 100.0);
-        renderer.fill_rect(page, display_list.background);
         DisplayList marks = find_matches.empty() ? DisplayList{} : find_highlights();
         if (has_selection) {
             DisplayList chosen = selection_highlights();
             marks.rects.insert(marks.rects.end(), chosen.rects.begin(), chosen.rects.end());
         }
-        if (marks.rects.empty()) {
-            renderer.draw_list(page_list(), 0, dy, page, kToolbarHeight);
+        PageKey key{(uint64_t)layout_generation + (page_epoch << 32), images.content_version(), scroll, zoom, w, h};
+        bool cacheable = marks.rects.empty() && page.h > 0 && page_is_still();
+        if (!cacheable) {
+            page_cached = false;
+            draw_page(page, dy, &marks);
+        } else if (page_cached && key == page_key) {
+            renderer.draw_layer(page);
+        } else if (renderer.begin_layer()) {
+            draw_page(page, dy, nullptr);
+            renderer.end_layer();
+            renderer.draw_layer(page);
+            page_key = key;
+            page_cached = true;
         } else {
-            DisplayList marked = page_list();
-            marked.rects.insert(marked.rects.end(), marks.rects.begin(), marks.rects.end());
-            renderer.draw_list(marked, 0, dy, page, kToolbarHeight);
+            renderer.end_layer();
+            page_cached = false;
+            draw_page(page, dy, nullptr);
         }
         std::string status = loading_status();
         if (status.empty() && settings.show_link_preview) status = hovered_link;
+        if (status.empty() && !notice.empty()) status = notice;
         if (!status.empty()) renderer.draw_list(status_bubble(status, w, h), 0, 0, page);
         if (find_bar.is_open()) {
             renderer.draw_list(find_bar.build(w, find_current, (int)find_matches.size(), renderer), 0, 0, page);
@@ -4093,6 +5711,8 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> install_extensions;
     bool use_extensions = true;
     bool incognito = false;
+    bool url_given = false;
+    bool recovered = false;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -4119,8 +5739,11 @@ int main(int argc, char* argv[]) {
             use_extensions = false;
         } else if (arg == "--incognito" || arg == "--private" || arg == "--inprivate") {
             incognito = true;
+        } else if (arg == "--recovered") {
+            recovered = true;
         } else if (!arg.empty() && arg[0] != '-') {
             url_text = arg;
+            url_given = true;
         }
     }
 
@@ -4145,8 +5768,21 @@ int main(int argc, char* argv[]) {
 
     adblock_load();
     adblock_set_enabled(startup.block_ads);
+    std::string running_marker;
+    if (screenshot.empty() && !incognito) {
+        char* base = SDL_GetBasePath();
+        install_crash_handler(std::string(base ? base : "") + g_self_name, recovered);
+        SDL_free(base);
+        running_marker = profile_path("running.lock");
+    }
+    bool crashed = recovered || (!running_marker.empty() && file_exists(running_marker));
+    if (!running_marker.empty()) std::ofstream(running_marker, std::ios::binary | std::ios::trunc) << "running\n";
+
     Browser browser;
     browser.settings = startup;
+    browser.apply_theme();
+    browser.load_downloads();
+    browser.passwords.load(profile_path("passwords.dat"));
     browser.chrome.set_show_home(startup.show_home_button);
     browser.chrome.set_incognito(incognito);
     std::string init_err;
@@ -4182,9 +5818,15 @@ int main(int argc, char* argv[]) {
     }
     browser.start_extensions();
 
-    browser.load(url, false);
+    bool restored = false;
+    if (screenshot.empty() && !incognito && !url_given && (startup.restore_session || crashed)) {
+        if (crashed) std::printf("Vasco did not close properly last time, reopening its tabs\n");
+        restored = browser.restore_session();
+    }
+    if (!restored) browser.load(url, false);
     if (!screenshot.empty()) {
         browser.wait_for_navigation(30000);
+        browser.wait_for_frames(15000);
         for (int round = 0; round < 3 && browser.images.pending() > 0; round++) {
             browser.images.wait(8000);
             browser.images_arrived();
@@ -4196,6 +5838,7 @@ int main(int argc, char* argv[]) {
             SDL_Delay((Uint32)wait);
             browser.run_timers();
         }
+        browser.paint();
         browser.paint(screenshot.c_str());
         browser.media.clear();
         browser.renderer.shutdown();
@@ -4209,13 +5852,20 @@ int main(int argc, char* argv[]) {
         bool have_event = wait < 0 ? SDL_WaitEvent(&event) == 1 : SDL_WaitEventTimeout(&event, wait) == 1;
 
         while (have_event) {
+            if (browser.pip.owns(event)) {
+                browser.pip_event(event);
+                have_event = SDL_PollEvent(&event) == 1;
+                continue;
+            }
             switch (event.type) {
                 case SDL_QUIT:
                     running = false;
                     break;
 
                 case SDL_WINDOWEVENT:
-                    if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                    if (event.window.event == SDL_WINDOWEVENT_CLOSE) {
+                        running = false;
+                    } else if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                         browser.relayout();
                     } else if (event.window.event == SDL_WINDOWEVENT_EXPOSED) {
                         browser.needs_paint = true;
@@ -4314,6 +5964,12 @@ int main(int argc, char* argv[]) {
                     break;
                 }
 
+                case SDL_RENDER_TARGETS_RESET:
+                case SDL_RENDER_DEVICE_RESET:
+                    browser.invalidate_page_cache();
+                    browser.needs_paint = true;
+                    break;
+
                 default:
                     if (event.type != 0 && event.type == browser.images.event_type()) {
                         browser.images_arrived();
@@ -4327,8 +5983,12 @@ int main(int argc, char* argv[]) {
 
         if (running) browser.run_timers();
         if (running && browser.needs_paint) browser.paint();
+        if (running) browser.save_session_if_changed();
     }
 
+    browser.save_session_if_changed();
+    if (!running_marker.empty()) std::remove(running_marker.c_str());
+    browser.pip.close();
     browser.media.clear();
     browser.renderer.shutdown();
     return 0;

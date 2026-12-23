@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -50,6 +51,8 @@ public:
     void set_animator(Animator* animator);
     void set_media(MediaManager* media);
     void set_layout(LayoutBridge* layout);
+    // Receives everything the page logs: console.*, uncaught errors, alert() and the like.
+    void set_console(std::function<void(const std::string& level, const std::string& text)> sink);
     void reset();
     void start(Node* document, const Url& url, int viewport_width, int viewport_height,
                const std::string& extension = "", const std::string& role = "");
@@ -65,6 +68,9 @@ public:
 
     bool take_navigation(Url& target);
     bool take_dirty(bool& stylesheets_changed);
+    // The elements whose subtrees need styling again after script changed the DOM; false when
+    // too much changed to say, and the whole document needs it.
+    bool take_restyle_roots(std::vector<const Node*>& roots);
 
 private:
     std::unique_ptr<JsState> state_;
@@ -72,5 +78,6 @@ private:
     Animator* animator_ = nullptr;
     MediaManager* media_ = nullptr;
     LayoutBridge* layout_ = nullptr;
+    std::function<void(const std::string&, const std::string&)> console_;
 
 };

@@ -63,6 +63,10 @@ struct Transform
     float scale_x = 1;
     float scale_y = 1;
     float rotate_deg = 0;
+    // After a rotation, a percentage translation can move along the other axis: these are the
+    // parts of translate_x that are a percentage of the box's height, and of translate_y of its width.
+    float translate_x_of_h = 0;
+    float translate_y_of_w = 0;
 };
 
 enum class BackgroundSize { Auto, Cover, Contain, Explicit };

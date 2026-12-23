@@ -494,6 +494,9 @@ struct Renderer::Impl {
     ImageStore* images = nullptr;
     std::unordered_map<uint64_t, SDL_Texture*> image_textures;
     MediaManager* media = nullptr;
+    SDL_Texture* layer = nullptr;
+    int layer_w = 0;
+    int layer_h = 0;
     struct VideoTexture {
         SDL_Texture* texture = nullptr;
         int w = 0;
@@ -1395,6 +1398,7 @@ void Renderer::shutdown() {
     impl_->clear_textures();
     impl_->clear_image_textures();
     impl_->clear_videos();
+    drop_layer();
     if (SDL_WasInit(SDL_INIT_VIDEO)) impl_->free_cursors();
     for (auto& kv : impl_->fonts) {
         if (kv.second) TTF_CloseFont(kv.second);
@@ -1435,6 +1439,21 @@ int Renderer::line_height(const FontKey& font) {
     TTF_Font* f = impl_->font_for(font);
     if (!f) return font.px;
     return (int)(TTF_FontHeight(f) * 1.2f);
+}
+
+SDL_Surface* Renderer::text_surface(const std::string& utf8, const FontKey& font, uint32_t color) {
+    if (utf8.empty() || !impl_->font_for(font)) return nullptr;
+    SDL_Surface* s = impl_->render_text(utf8, font, color);
+    if (!s || s->format->format == SDL_PIXELFORMAT_ARGB8888) return s;
+    SDL_Surface* converted = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ARGB8888, 0);
+    SDL_FreeSurface(s);
+    return converted;
+}
+
+int Renderer::descent(const FontKey& font) {
+    TTF_Font* f = impl_->font_for(font);
+    if (!f) return font.px / 4;
+    return -TTF_FontDescent(f);
 }
 
 int Renderer::ascent(const FontKey& font) {
@@ -1579,6 +1598,40 @@ void Renderer::draw_list(const DisplayList& list, int dx, int page_dy, const Rec
 
 void Renderer::end_frame() {
     SDL_RenderPresent(impl_->renderer);
+}
+
+bool Renderer::begin_layer() {
+    if (!impl_->renderer || !SDL_RenderTargetSupported(impl_->renderer)) return false;
+    int w = 0, h = 0;
+    if (SDL_GetRendererOutputSize(impl_->renderer, &w, &h) != 0 || w <= 0 || h <= 0) return false;
+    if (!impl_->layer || impl_->layer_w != w || impl_->layer_h != h) {
+        drop_layer();
+        impl_->layer = SDL_CreateTexture(impl_->renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!impl_->layer) return false;
+        SDL_SetTextureBlendMode(impl_->layer, SDL_BLENDMODE_NONE);
+        impl_->layer_w = w;
+        impl_->layer_h = h;
+    }
+    if (SDL_SetRenderTarget(impl_->renderer, impl_->layer) != 0) return false;
+    impl_->set_draw_color(0xFFFFFF);
+    SDL_RenderClear(impl_->renderer);
+    return true;
+}
+
+void Renderer::end_layer() {
+    SDL_SetRenderTarget(impl_->renderer, nullptr);
+}
+
+void Renderer::draw_layer(const Rect& area) {
+    if (!impl_->layer) return;
+    SDL_Rect rect{area.x, area.y, area.w, area.h};
+    SDL_RenderCopy(impl_->renderer, impl_->layer, &rect, &rect);
+}
+
+void Renderer::drop_layer() {
+    if (impl_->layer) SDL_DestroyTexture(impl_->layer);
+    impl_->layer = nullptr;
+    impl_->layer_w = impl_->layer_h = 0;
 }
 
 void Renderer::set_title(const std::string& title) {

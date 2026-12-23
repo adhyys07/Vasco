@@ -578,7 +578,7 @@ class MediaError {
   constructor(code, message) { this.code = code; this.message = message; }
 }
 Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
-const playable = /^(video\/(mp4|webm|ogg|quicktime|x-matroska|mpeg)|audio\/(mp4|mpeg|mp3|ogg|webm|wav|wave|x-wav|flac|x-flac|aac|x-m4a|opus)|application\/ogg)$/;
+const playable = /^(video\/(mp4|webm|ogg|quicktime|x-matroska|mpeg)|audio\/(mp4|mpeg|mp3|ogg|webm|wav|wave|x-wav|flac|x-flac|aac|x-m4a|opus)|application\/ogg|application\/(vnd\.apple\.mpegurl|x-mpegurl)|audio\/(x-)?mpegurl|video\/mp2t)$/;
 const mediaGetter = (name, fallback, pick) => define(name, function () {
   if (!isMedia(this)) return undefined;
   const s = mediaState(this);
@@ -685,7 +685,23 @@ const mediaMethods = {
   getVideoPlaybackQuality() {
     return { creationTime: g.performance.now(), totalVideoFrames: 0, droppedVideoFrames: 0, corruptedVideoFrames: 0 };
   },
-  requestPictureInPicture() { return Promise.reject(new DOMException('Picture-in-Picture is not supported.', 'NotSupportedError')); },
+  requestPictureInPicture() {
+    if (String(this.tagName) !== 'VIDEO') {
+      return Promise.reject(new DOMException('Only a video can be shown in picture-in-picture.', 'NotSupportedError'));
+    }
+    if (this.hasAttribute('disablepictureinpicture')) {
+      return Promise.reject(new DOMException('This video does not allow picture-in-picture.', 'InvalidStateError'));
+    }
+    if (!V.media_control(this, 'pip', 1)) {
+      return Promise.reject(new DOMException('The video has no picture to show yet.', 'InvalidStateError'));
+    }
+    const video = this;
+    const pipWindow = new g.PictureInPictureWindow();
+    Object.defineProperty(pipWindow, 'width', { get: () => video.videoWidth });
+    Object.defineProperty(pipWindow, 'height', { get: () => video.videoHeight });
+    pipWindow.onresize = null;
+    return Promise.resolve(pipWindow);
+  },
   addTextTrack() { return { mode: 'disabled', cues: [], addCue() {}, removeCue() {} }; },
 };
 for (const [name, fn] of Object.entries(mediaMethods)) {
@@ -2555,11 +2571,6 @@ g.CustomElementRegistry = function CustomElementRegistry() { throw new TypeError
 
 const adoptedSheets = new WeakMap();
 const isShadowRoot = (n) => isNode(n) && n.localName === 'vasco-shadow-root';
-const scopeCss = (css, host) => {
-  if (!host) return css;
-  const tag = host.localName;
-  return css.replace(/:host\(([^)]*)\)/g, tag + '$1').replace(/:host\b/g, tag).replace(/::slotted\(([^)]*)\)/g, '$1');
-};
 const refreshAdopted = (root) => {
   const entry = adoptedSheets.get(root);
   if (!entry) return;
@@ -2570,7 +2581,7 @@ const refreshAdopted = (root) => {
     if (!parent) return;
     nativeInsertBefore.call(parent, entry.style, parent.firstChild);
   }
-  entry.style.textContent = scopeCss(entry.sheets.map((s) => s._text).join('\n'), root === doc ? null : root.host);
+  entry.style.textContent = entry.sheets.map((s) => s._text).join('\n');
 };
 class CSSStyleSheet {
   constructor(options = {}) {
@@ -3314,5 +3325,658 @@ class IntersectionObserver {
   }
 }
 Object.assign(g, { MutationObserver, ResizeObserver, IntersectionObserver });
+// Web Workers: each one runs on its own thread in its own engine (src/js/worker.cpp). Messages
+// are packed by __vasco_codec, and the page collects the worker's replies every 15 ms.
+{
+  const codec = g.__vasco_codec;
+  class MessageEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.data = init.data;
+      this.origin = String(init.origin ?? '');
+      this.lastEventId = String(init.lastEventId ?? '');
+      this.source = init.source ?? null;
+      this.ports = init.ports ? [...init.ports] : [];
+    }
+  }
+  class ErrorEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.message = String(init.message ?? '');
+      this.filename = String(init.filename ?? '');
+      this.lineno = init.lineno ?? 0;
+      this.colno = init.colno ?? 0;
+      this.error = init.error ?? null;
+    }
+  }
+  g.MessageEvent = MessageEvent;
+  g.ErrorEvent = ErrorEvent;
+
+  const workers = new Map();
+  let pollTimer = 0;
+  const poll = () => {
+    for (const [id, kind, data] of V.worker('poll')) {
+      const w = workers.get(id);
+      if (kind === 'log') {
+        const cut = data.indexOf('\n');
+        V.log(data.slice(0, cut), '[worker] ' + data.slice(cut + 1));
+        continue;
+      }
+      if (!w) continue;
+      if (kind === 'message') {
+        let value;
+        try { value = codec.unpack(data); } catch (e) {
+          dispatch(w, new MessageEvent('messageerror'));
+          continue;
+        }
+        dispatch(w, new MessageEvent('message', { data: value }));
+      } else if (kind === 'error') {
+        const first = data.split('\n')[0];
+        const event = new ErrorEvent('error', { cancelable: true, message: first, filename: w._url });
+        dispatch(w, event);
+        if (!event.defaultPrevented) V.log('error', 'Uncaught (in worker ' + w._url + ') ' + data);
+      } else if (kind === 'closed') {
+        workers.delete(id);
+      }
+    }
+    if (!workers.size && pollTimer) { g.clearInterval(pollTimer); pollTimer = 0; }
+  };
+  const dataUrlText = (href) => {
+    const comma = href.indexOf(',');
+    const meta = href.slice(5, comma);
+    const body = href.slice(comma + 1);
+    return /;base64$/i.test(meta) ? fromUtf8(codec.fromB64(decodeURIComponent(body))) : decodeURIComponent(body);
+  };
+  class Worker {
+    constructor(url, options = {}) {
+      if (!new.target) throw new TypeError("Failed to construct 'Worker': Please use the 'new' operator.");
+      const raw = String(url);
+      const href = /^(blob|data):/i.test(raw) ? raw : new g.URL(raw, doc.baseURI || location.href).href;
+      let source = '';
+      if (href.startsWith('blob:')) {
+        const blob = objectUrls.get(href);
+        if (!(blob instanceof Blob)) throw new g.DOMException("Failed to construct 'Worker': the blob URL is not valid.", 'SecurityError');
+        source = fromUtf8(blob._bytes);
+      } else if (href.startsWith('data:')) {
+        source = dataUrlText(href);
+      } else if (new g.URL(href).origin !== location.origin) {
+        throw new g.DOMException("Failed to construct 'Worker': Script at '" + href + "' cannot be accessed from origin '" +
+                                 location.origin + "'.", 'SecurityError');
+      }
+      const base = href.startsWith('blob:') || href.startsWith('data:') ? location.href : href;
+      Object.defineProperty(this, '_url', { value: href });
+      Object.defineProperty(this, '_id', {
+        value: V.worker('start', base, source, options && options.type === 'module' ? 'module' : 'classic',
+                        String((options && options.name) || '')),
+      });
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+      workers.set(this._id, this);
+      if (!pollTimer) pollTimer = g.setInterval(poll, 15);
+    }
+    postMessage(message) {
+      if (workers.has(this._id)) V.worker('post', this._id, codec.pack(message));
+    }
+    terminate() {
+      V.worker('stop', this._id);
+      workers.delete(this._id);
+    }
+  }
+  Object.assign(Worker.prototype, eventTargetMethods);
+  g.Worker = Worker;
+
+  class MessagePort {
+    constructor() { this._other = null; this._open = false; this._queue = []; this.onmessage = null; }
+    postMessage(message) {
+      const other = this._other;
+      if (!other) return;
+      const data = codec.unpack(codec.pack(message));
+      g.setTimeout(() => {
+        if (other._open || other.onmessage) dispatch(other, new MessageEvent('message', { data }));
+        else other._queue.push(data);
+      }, 0);
+    }
+    start() {
+      this._open = true;
+      for (const data of this._queue.splice(0)) dispatch(this, new MessageEvent('message', { data }));
+    }
+    close() { if (this._other) this._other._other = null; this._other = null; }
+  }
+  Object.assign(MessagePort.prototype, eventTargetMethods);
+  class MessageChannel {
+    constructor() {
+      this.port1 = new MessagePort();
+      this.port2 = new MessagePort();
+      this.port1._other = this.port2;
+      this.port2._other = this.port1;
+    }
+  }
+  g.MessagePort = MessagePort;
+  g.MessageChannel = MessageChannel;
+
+  g.postMessage = (message, targetOrigin = '*') => {
+    const data = codec.unpack(codec.pack(message));
+    g.setTimeout(() => dispatch(g, new MessageEvent('message', { data, origin: location.origin, source: g })), 0);
+  };
+  const channels = new Map();
+  class BroadcastChannel {
+    constructor(name) {
+      this.name = String(name);
+      this.onmessage = null;
+      if (!channels.has(this.name)) channels.set(this.name, new Set());
+      channels.get(this.name).add(this);
+    }
+    postMessage(message) {
+      const packed = codec.pack(message);
+      for (const other of channels.get(this.name) || []) {
+        if (other === this) continue;
+        g.setTimeout(() => dispatch(other, new MessageEvent('message', { data: codec.unpack(packed) })), 0);
+      }
+    }
+    close() { const set = channels.get(this.name); if (set) set.delete(this); }
+  }
+  Object.assign(BroadcastChannel.prototype, eventTargetMethods);
+  g.BroadcastChannel = BroadcastChannel;
+}
+// <canvas> 2D: the drawing happens in C++ (src/ui/canvas.cpp); this is the script-facing API.
+{
+  const isCanvas = (n) => isNode(n) && n.localName === 'canvas';
+  const isImg = (n) => isNode(n) && n.localName === 'img';
+  const sizeOf = (el, name, fallback) => {
+    const v = parseInt(el.getAttribute(name), 10);
+    return Number.isFinite(v) && v >= 0 ? v : fallback;
+  };
+  for (const [name, fallback] of [['width', 300], ['height', 150]]) {
+    const d = Object.getOwnPropertyDescriptor(NodeProto, name);
+    Object.defineProperty(NodeProto, name, {
+      get() {
+        if (isCanvas(this)) return sizeOf(this, name, fallback);
+        if (isImg(this) && !this.hasAttribute(name)) {
+          const s = V.canvas('imageSize', this);
+          return s ? s[name === 'width' ? 0 : 1] : 0;
+        }
+        return d.get.call(this);
+      },
+      set(v) {
+        if (isCanvas(this)) {
+          const n = Math.max(0, Math.floor(Number(v)) || 0);
+          this.setAttribute(name, String(n));
+          V.canvas('size', this, sizeOf(this, 'width', 300), sizeOf(this, 'height', 150));
+          const ctx = contexts.get(this);
+          if (ctx) ctx._resetState();
+          return;
+        }
+        d.set.call(this, v);
+      },
+      configurable: true,
+      enumerable: true,
+    });
+  }
+  const srcDesc = Object.getOwnPropertyDescriptor(NodeProto, 'src');
+  Object.defineProperty(NodeProto, 'src', {
+    get() { return srcDesc.get.call(this); },
+    set(v) {
+      srcDesc.set.call(this, v);
+      if (isImg(this) && !this.isConnected) V.canvas('loadImage', this);
+    },
+    configurable: true,
+    enumerable: true,
+  });
+  define('naturalWidth', function () {
+    if (!isImg(this)) return undefined;
+    const s = V.canvas('imageSize', this);
+    return s ? s[0] : 0;
+  });
+  define('naturalHeight', function () {
+    if (!isImg(this)) return undefined;
+    const s = V.canvas('imageSize', this);
+    return s ? s[1] : 0;
+  });
+  define('complete', function () {
+    if (!isImg(this)) return undefined;
+    return !this.getAttribute('src') || !!V.canvas('imageSize', this);
+  });
+  Object.defineProperty(NodeProto, 'decode', {
+    value() {
+      return new Promise((resolve, reject) => {
+        if (!isImg(this) || this.complete) { resolve(); return; }
+        this.addEventListener('load', () => resolve(), { once: true });
+        this.addEventListener('error', () => reject(new g.DOMException('The image could not be decoded.', 'EncodingError')), { once: true });
+      });
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  class ImageData {
+    constructor(a, b, c) {
+      if (a instanceof Uint8ClampedArray) {
+        const w = b >>> 0;
+        const h = c === undefined ? a.length / 4 / w : c >>> 0;
+        if (!w || a.length !== w * h * 4) throw new g.DOMException('The input data has an invalid length.', 'IndexSizeError');
+        this.data = a;
+        this.width = w;
+        this.height = h;
+      } else {
+        const w = a >>> 0, h = b >>> 0;
+        if (!w || !h) throw new g.DOMException('The source width is 0.', 'IndexSizeError');
+        this.width = w;
+        this.height = h;
+        this.data = new Uint8ClampedArray(w * h * 4);
+      }
+      this.colorSpace = 'srgb';
+    }
+  }
+  g.ImageData = ImageData;
+
+  class CanvasGradient {
+    constructor(spec) { this._spec = spec; this._stops = []; this._v = 0; }
+    addColorStop(offset, color) {
+      const o = Number(offset);
+      if (!(o >= 0 && o <= 1)) throw new g.DOMException('The provided value is outside the range [0, 1].', 'IndexSizeError');
+      this._stops.push(o, String(color));
+      this._v++;
+    }
+    _list() { return [...this._spec, ...this._stops]; }
+  }
+  class CanvasPattern { setTransform() {} }
+  g.CanvasGradient = CanvasGradient;
+  g.CanvasPattern = CanvasPattern;
+
+  class Path2D {
+    constructor(init) {
+      this._ops = [];
+      if (init instanceof Path2D) this._ops = init._ops.slice();
+      else if (typeof init === 'string') this._svg(init);
+    }
+    addPath(p) { if (p instanceof Path2D) this._ops.push(...p._ops); }
+    _svg(d) {
+      const tokens = String(d).match(/[a-zA-Z]|-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g) || [];
+      let i = 0, cmd = '', x = 0, y = 0, sx = 0, sy = 0, cx = 0, cy = 0, prev = '';
+      const n = () => parseFloat(tokens[i++]);
+      while (i < tokens.length) {
+        if (/[a-zA-Z]/.test(tokens[i])) cmd = tokens[i++];
+        const rel = cmd === cmd.toLowerCase();
+        const C = cmd.toUpperCase();
+        const ox = rel ? x : 0, oy = rel ? y : 0;
+        if (C === 'M') { x = ox + n(); y = oy + n(); sx = x; sy = y; this.moveTo(x, y); cmd = rel ? 'l' : 'L'; }
+        else if (C === 'L') { x = ox + n(); y = oy + n(); this.lineTo(x, y); }
+        else if (C === 'H') { x = ox + n(); this.lineTo(x, y); }
+        else if (C === 'V') { y = oy + n(); this.lineTo(x, y); }
+        else if (C === 'C') { const a = ox + n(), b = oy + n(); cx = ox + n(); cy = oy + n(); x = ox + n(); y = oy + n(); this.bezierCurveTo(a, b, cx, cy, x, y); }
+        else if (C === 'S') {
+          const a = /[CS]/.test(prev) ? 2 * x - cx : x, b = /[CS]/.test(prev) ? 2 * y - cy : y;
+          cx = ox + n(); cy = oy + n(); x = ox + n(); y = oy + n(); this.bezierCurveTo(a, b, cx, cy, x, y);
+        }
+        else if (C === 'Q') { cx = ox + n(); cy = oy + n(); x = ox + n(); y = oy + n(); this.quadraticCurveTo(cx, cy, x, y); }
+        else if (C === 'T') {
+          cx = /[QT]/.test(prev) ? 2 * x - cx : x; cy = /[QT]/.test(prev) ? 2 * y - cy : y;
+          x = ox + n(); y = oy + n(); this.quadraticCurveTo(cx, cy, x, y);
+        }
+        else if (C === 'A') {
+          const rx = Math.abs(n()), ry = Math.abs(n()), rot = n() * Math.PI / 180, large = n(), sweep = n();
+          const ex = ox + n(), ey = oy + n();
+          this._arcSvg(x, y, rx, ry, rot, large, sweep, ex, ey);
+          x = ex; y = ey;
+        }
+        else if (C === 'Z') { this.closePath(); x = sx; y = sy; }
+        else { i++; }
+        prev = C;
+      }
+    }
+    _arcSvg(x1, y1, rx, ry, phi, large, sweep, x2, y2) {
+      if (!rx || !ry) { this.lineTo(x2, y2); return; }
+      const cos = Math.cos(phi), sin = Math.sin(phi);
+      const dx = (x1 - x2) / 2, dy = (y1 - y2) / 2;
+      const x1p = cos * dx + sin * dy, y1p = -sin * dx + cos * dy;
+      const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+      if (lambda > 1) { rx *= Math.sqrt(lambda); ry *= Math.sqrt(lambda); }
+      const sign = large === sweep ? -1 : 1;
+      const num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+      const coef = sign * Math.sqrt(Math.max(0, num / (rx * rx * y1p * y1p + ry * ry * x1p * x1p)));
+      const cxp = coef * (rx * y1p) / ry, cyp = coef * -(ry * x1p) / rx;
+      const cx = cos * cxp - sin * cyp + (x1 + x2) / 2, cy = sin * cxp + cos * cyp + (y1 + y2) / 2;
+      const ang = (ux, uy, vx, vy) => Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+      const a1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+      let da = ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+      if (!sweep && da > 0) da -= 2 * Math.PI;
+      if (sweep && da < 0) da += 2 * Math.PI;
+      this.ellipse(cx, cy, rx, ry, phi, a1, a1 + da, !sweep);
+    }
+  }
+  for (const name of ['moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'arc', 'arcTo', 'ellipse', 'rect',
+                      'roundRect', 'closePath']) {
+    Path2D.prototype[name] = function (...args) { this._ops.push([name, args]); };
+  }
+  g.Path2D = Path2D;
+
+  const radiusOf = (r) => {
+    if (Array.isArray(r)) r = r[0];
+    if (r && typeof r === 'object') r = r.x || 0;
+    return Number(r) || 0;
+  };
+  const styleProps = { fillStyle: '#000000', strokeStyle: '#000000' };
+  const simple = {
+    lineWidth: 1, miterLimit: 10, globalAlpha: 1, lineDashOffset: 0, shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0,
+  };
+  const named = {
+    lineCap: 'butt', lineJoin: 'miter', globalCompositeOperation: 'source-over', textAlign: 'start',
+    textBaseline: 'alphabetic', font: '10px sans-serif', shadowColor: 'rgba(0, 0, 0, 0)',
+  };
+  const nativeName = { globalCompositeOperation: 'composite' };
+  const normalizeColor = (c) => {
+    const m = /^#([0-9a-f]{6})$/i.exec(c);
+    return m ? '#' + m[1].toLowerCase() : c;
+  };
+
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      Object.defineProperty(this, 'canvas', { value: canvas, enumerable: true });
+      this._stack = [];
+      this._resetState();
+    }
+    _resetState() {
+      this._s = Object.assign({}, styleProps, simple, named, { dash: [], smoothing: true, sentFill: null, sentStroke: null });
+      this._stack = [];
+    }
+    _call(op, ...args) { return V.canvas(op, this.canvas, ...args); }
+    _paint(which) {
+      const v = this._s[which];
+      if (v instanceof CanvasGradient) {
+        const key = which === 'fillStyle' ? 'sentFill' : 'sentStroke';
+        if (this._s[key] !== v || this._s[key + 'V'] !== v._v) {
+          this._call(which === 'fillStyle' ? 'fillGradient' : 'strokeGradient', v._list());
+          this._s[key] = v;
+          this._s[key + 'V'] = v._v;
+        }
+      }
+    }
+    save() { this._stack.push(Object.assign({}, this._s, { dash: this._s.dash.slice() })); this._call('save'); }
+    restore() { if (this._stack.length) this._s = this._stack.pop(); this._call('restore'); }
+    reset() { this._resetState(); this._call('reset'); }
+    scale(x, y) { this._call('transform', x, 0, 0, y, 0, 0); }
+    rotate(a) { const c = Math.cos(a), s = Math.sin(a); this._call('transform', c, s, -s, c, 0, 0); }
+    translate(x, y) { this._call('transform', 1, 0, 0, 1, x, y); }
+    transform(a, b, c, d, e, f) { this._call('transform', a, b, c, d, e, f); }
+    setTransform(a, b, c, d, e, f) {
+      if (a && typeof a === 'object') {
+        const m = a;
+        this._call('setTransform', m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0);
+      } else if (a === undefined) {
+        this._call('setTransform', 1, 0, 0, 1, 0, 0);
+      } else {
+        this._call('setTransform', a, b, c, d, e, f);
+      }
+    }
+    resetTransform() { this._call('setTransform', 1, 0, 0, 1, 0, 0); }
+    getTransform() {
+      const [a, b, c, d, e, f] = this._call('getTransform');
+      const M = g.DOMMatrix;
+      return typeof M === 'function' ? new M([a, b, c, d, e, f]) : { a, b, c, d, e, f, is2D: true, isIdentity: a === 1 && !b && !c && d === 1 && !e && !f };
+    }
+    beginPath() { this._call('beginPath'); }
+    closePath() { this._call('closePath'); }
+    moveTo(x, y) { this._call('moveTo', x, y); }
+    lineTo(x, y) { this._call('lineTo', x, y); }
+    quadraticCurveTo(a, b, x, y) { this._call('quadraticCurveTo', a, b, x, y); }
+    bezierCurveTo(a, b, c, d, x, y) { this._call('bezierCurveTo', a, b, c, d, x, y); }
+    arc(x, y, r, s, e, ccw) {
+      if (r < 0) throw new g.DOMException('The radius provided is negative.', 'IndexSizeError');
+      this._call('arc', x, y, r, s, e, !!ccw);
+    }
+    arcTo(x1, y1, x2, y2, r) { this._call('arcTo', x1, y1, x2, y2, r); }
+    ellipse(x, y, rx, ry, rot, s, e, ccw) { this._call('ellipse', x, y, rx, ry, rot, s, e, !!ccw); }
+    rect(x, y, w, h) { this._call('rect', x, y, w, h); }
+    roundRect(x, y, w, h, r) { this._call('roundRect', x, y, w, h, radiusOf(r)); }
+    _usePath(path) {
+      this._call('beginPath');
+      for (const [name, args] of path._ops) {
+        if (name === 'roundRect') this._call(name, args[0], args[1], args[2], args[3], radiusOf(args[4]));
+        else this._call(name, ...args);
+      }
+    }
+    _withPath(path, fn) {
+      if (!(path instanceof Path2D)) return fn();
+      this._call('save');
+      this._usePath(path);
+      const r = fn();
+      this._call('restore');
+      return r;
+    }
+    fill(a, b) {
+      this._paint('fillStyle');
+      const path = a instanceof Path2D ? a : null;
+      const rule = (path ? b : a) === 'evenodd';
+      if (!path) { this._call('fill', rule); return; }
+      this._call('save');
+      this._usePath(path);
+      this._call('restore');
+      this._call('fill', rule);
+    }
+    stroke(path) {
+      this._paint('strokeStyle');
+      if (path instanceof Path2D) this._usePath(path);
+      this._call('stroke');
+    }
+    clip(a, b) {
+      const path = a instanceof Path2D ? a : null;
+      if (path) this._usePath(path);
+      this._call('clip', (path ? b : a) === 'evenodd');
+    }
+    isPointInPath(a, b, c, d) {
+      if (a instanceof Path2D) { this._usePath(a); return this._call('isPointInPath', b, c, d === 'evenodd'); }
+      return this._call('isPointInPath', a, b, c === 'evenodd');
+    }
+    isPointInStroke() { return false; }
+    fillRect(x, y, w, h) { this._paint('fillStyle'); this._call('fillRect', x, y, w, h); }
+    strokeRect(x, y, w, h) { this._paint('strokeStyle'); this._call('strokeRect', x, y, w, h); }
+    clearRect(x, y, w, h) { this._call('clearRect', x, y, w, h); }
+    fillText(t, x, y, max) { this._paint('fillStyle'); this._call('fillText', String(t), x, y, max); }
+    strokeText(t, x, y, max) { this._paint('strokeStyle'); this._call('strokeText', String(t), x, y, max); }
+    measureText(t) {
+      const [width, ascent, descent] = this._call('measureText', String(t));
+      const left = this._s.textAlign === 'center' ? width / 2 : (this._s.textAlign === 'right' || this._s.textAlign === 'end') ? width : 0;
+      return {
+        width, actualBoundingBoxLeft: left, actualBoundingBoxRight: width - left,
+        actualBoundingBoxAscent: ascent, actualBoundingBoxDescent: descent,
+        fontBoundingBoxAscent: ascent, fontBoundingBoxDescent: descent,
+        emHeightAscent: ascent, emHeightDescent: descent, alphabeticBaseline: 0, hangingBaseline: ascent * 0.8, ideographicBaseline: -descent,
+      };
+    }
+    setLineDash(list) {
+      const l = [...(list || [])].map(Number);
+      if (l.some((v) => !Number.isFinite(v) || v < 0)) return;
+      this._s.dash = l.length % 2 ? l.concat(l) : l;
+      this._call('lineDash', this._s.dash);
+    }
+    getLineDash() { return this._s.dash.slice(); }
+    createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient([0, x0, y0, 0, x1, y1, 0]); }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) {
+      if (r0 < 0 || r1 < 0) throw new g.DOMException('The radius provided is negative.', 'IndexSizeError');
+      return new CanvasGradient([1, x0, y0, r0, x1, y1, r1]);
+    }
+    createConicGradient(angle, x, y) { return new CanvasGradient([1, x, y, 0, x, y, 1e6]); }
+    createPattern() { return new CanvasPattern(); }
+    createImageData(a, b) {
+      if (a instanceof ImageData) return new ImageData(a.width, a.height);
+      return new ImageData(Math.abs(a | 0), Math.abs(b | 0));
+    }
+    getImageData(x, y, w, h) {
+      if (!w || !h) throw new g.DOMException('The source width is 0.', 'IndexSizeError');
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+      w = Math.ceil(w); h = Math.ceil(h);
+      const buf = this._call('getImageData', x, y, w, h);
+      return new ImageData(new Uint8ClampedArray(buf), w, h);
+    }
+    putImageData(img, dx, dy, x = 0, y = 0, w, h) {
+      const d = img.data;
+      this._call('putImageData', new Uint8Array(d.buffer, d.byteOffset, d.byteLength), img.width, img.height, dx | 0, dy | 0,
+                 x | 0, y | 0, w === undefined ? img.width : w | 0, h === undefined ? img.height : h | 0);
+    }
+    drawImage(image, ...a) {
+      let src = image;
+      if (src && src._source) src = src._source;
+      if (!isNode(src) || (src.localName !== 'img' && src.localName !== 'canvas')) return;
+      if (a.length === 2) this._call('drawImage', src, 0, 0, undefined, undefined, a[0], a[1]);
+      else if (a.length === 4) this._call('drawImage', src, 0, 0, undefined, undefined, a[0], a[1], a[2], a[3]);
+      else if (a.length >= 8) this._call('drawImage', src, ...a.slice(0, 8));
+    }
+    get imageSmoothingEnabled() { return this._s.smoothing; }
+    set imageSmoothingEnabled(v) { this._s.smoothing = !!v; this._call('smoothing', !!v); }
+    get imageSmoothingQuality() { return 'low'; }
+    set imageSmoothingQuality(v) {}
+    get filter() { return 'none'; }
+    set filter(v) {}
+    get direction() { return 'ltr'; }
+    set direction(v) {}
+    get letterSpacing() { return '0px'; }
+    set letterSpacing(v) {}
+    getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: 'srgb', willReadFrequently: false }; }
+    isContextLost() { return false; }
+    drawFocusIfNeeded() {}
+  }
+  for (const prop of Object.keys(styleProps)) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, prop, {
+      get() { return this._s[prop]; },
+      set(v) {
+        if (v instanceof CanvasGradient) { this._s[prop] = v; this._s[prop === 'fillStyle' ? 'sentFill' : 'sentStroke'] = null; return; }
+        if (v instanceof CanvasPattern) return;
+        const s = String(v);
+        if (this._call(prop, s)) this._s[prop] = normalizeColor(s.trim());
+      },
+      configurable: true,
+    });
+  }
+  for (const prop of Object.keys(simple)) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, prop, {
+      get() { return this._s[prop]; },
+      set(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return;
+        if ((prop === 'lineWidth' || prop === 'miterLimit') && n <= 0) return;
+        if (prop === 'globalAlpha' && (n < 0 || n > 1)) return;
+        if (prop === 'shadowBlur' && n < 0) return;
+        this._s[prop] = n;
+        this._call(prop, n);
+      },
+      configurable: true,
+    });
+  }
+  for (const prop of Object.keys(named)) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, prop, {
+      get() { return this._s[prop]; },
+      set(v) {
+        const s = String(v);
+        if (this._call(nativeName[prop] || prop, s)) this._s[prop] = s;
+      },
+      configurable: true,
+    });
+  }
+  g.CanvasRenderingContext2D = CanvasRenderingContext2D;
+
+  const contexts = new WeakMap();
+  Object.defineProperty(NodeProto, 'getContext', {
+    value(type) {
+      if (!isCanvas(this)) return undefined;
+      if (String(type) !== '2d') return null;
+      let ctx = contexts.get(this);
+      if (!ctx) {
+        V.canvas('size', this, sizeOf(this, 'width', 300), sizeOf(this, 'height', 150));
+        ctx = new CanvasRenderingContext2D(this);
+        contexts.set(this, ctx);
+      }
+      return ctx;
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(NodeProto, 'toDataURL', {
+    value() { return isCanvas(this) ? V.canvas('toDataURL', this) : undefined; },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(NodeProto, 'toBlob', {
+    value(callback, type) {
+      if (!isCanvas(this)) return;
+      const url = V.canvas('toDataURL', this);
+      const bin = g.atob(url.slice(url.indexOf(',') + 1));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new g.Blob([bytes], { type: 'image/png' });
+      g.setTimeout(() => callback(blob), 0);
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(NodeProto, 'captureStream', { value() { return null; }, writable: true, configurable: true });
+  g.createImageBitmap = (source) => new Promise((resolve, reject) => {
+    const done = (el) => {
+      const s = V.canvas('imageSize', el);
+      if (!s) { reject(new g.DOMException('The source image could not be decoded.', 'InvalidStateError')); return; }
+      resolve({ width: s[0], height: s[1], _source: el, close() {} });
+    };
+    if (source instanceof ImageData) {
+      const c = doc.createElement('canvas');
+      c.width = source.width;
+      c.height = source.height;
+      c.getContext('2d').putImageData(source, 0, 0);
+      done(c);
+    } else if (source instanceof g.Blob) {
+      const img = doc.createElement('img');
+      img.onload = () => done(img);
+      img.onerror = () => reject(new g.DOMException('The source image could not be decoded.', 'InvalidStateError'));
+      img.src = g.URL.createObjectURL(source);
+    } else if (source && source._source) {
+      done(source._source);
+    } else if (isNode(source) && source.localName === 'img' && !source.complete) {
+      source.addEventListener('load', () => done(source), { once: true });
+      source.addEventListener('error', () => reject(new g.DOMException('The source image could not be decoded.', 'InvalidStateError')), { once: true });
+    } else {
+      done(source);
+    }
+  });
+  if (typeof g.Image !== 'function') {
+    g.Image = function Image(w, h) {
+      const img = doc.createElement('img');
+      if (w !== undefined) img.setAttribute('width', String(w));
+      if (h !== undefined) img.setAttribute('height', String(h));
+      return img;
+    };
+  }
+}
+
+// Picture-in-picture: the browser shows the video in its own small window.
+g.PictureInPictureWindow = class PictureInPictureWindow {
+  constructor() { this.onresize = null; }
+  addEventListener() {}
+  removeEventListener() {}
+  dispatchEvent() { return true; }
+};
+{
+  const pipVideo = () => {
+    for (const v of doc.querySelectorAll('video')) {
+      if (V.media_control(v, 'pip_state', 0)) return v;
+    }
+    return null;
+  };
+  Object.defineProperty(doc, 'pictureInPictureEnabled', { get: () => true, configurable: true });
+  Object.defineProperty(doc, 'pictureInPictureElement', { get: pipVideo, configurable: true });
+  doc.exitPictureInPicture = function exitPictureInPicture() {
+    const v = pipVideo();
+    if (!v) return Promise.reject(new DOMException('No video is in picture-in-picture.', 'InvalidStateError'));
+    V.media_control(v, 'pip', 0);
+    return Promise.resolve();
+  };
+  Object.defineProperty(NodeProto, 'disablePictureInPicture', {
+    get() { return this.hasAttribute && this.hasAttribute('disablepictureinpicture'); },
+    set(on) { if (on) this.setAttribute('disablepictureinpicture', ''); else this.removeAttribute('disablepictureinpicture'); },
+    configurable: true,
+  });
+  g.PictureInPictureEvent = class PictureInPictureEvent extends Event {
+    constructor(type, init = {}) { super(type, init); this.pictureInPictureWindow = init.pictureInPictureWindow || null; }
+  };
+}
 })();
 )JS";

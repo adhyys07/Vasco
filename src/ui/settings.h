@@ -34,6 +34,10 @@ struct Settings {
     bool redirect_youtube = true;
     std::string youtube_frontend = "yewtu.be";
     bool block_ads = true;
+    bool dark_ui = false;
+    bool force_dark_pages = false;
+    bool restore_session = true;
+    bool offer_passwords = true;
     std::map<std::string, int> site_zoom;
     std::vector<Bookmark> bookmarks;
     std::vector<HistoryEntry> history;

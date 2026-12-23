@@ -89,6 +89,10 @@ public:
     void user_activated() { activated_ = true; }
 
     bool control(const Node* node, const Url& base, const std::string& action, double value);
+    int pip_id() const { return pip_id_; }
+    bool take_pip_changed();
+    bool enter_pip(int id);
+    void exit_pip();
     void play(int id);
     void pause(int id);
     void toggle(int id);
@@ -108,11 +112,9 @@ public:
     std::vector<Event> take_events();
     bool has_events() const { return !events_.empty(); }
 
-    // Blob URLs made by URL.createObjectURL(blob), so <video src="blob:..."> can play them.
     void blob_register(const std::string& url, std::string bytes);
     void blob_revoke(const std::string& url);
 
-    // Media Source Extensions: the page's JavaScript appends the media bytes itself.
     int mse_create();
     void mse_register_url(int ms, const std::string& url);
     bool mse_attach(const Node* node, int ms, const std::string& url);
@@ -155,6 +157,8 @@ private:
     uint32_t wake_event_ = 0;
     bool audio_ready_ = false;
     bool activated_ = false;
+    int pip_id_ = 0;
+    bool pip_changed_ = false;
     int next_id_ = 1;
     std::unordered_map<int, std::shared_ptr<Player>> players_;
     std::unordered_map<const Node*, int> by_node_;

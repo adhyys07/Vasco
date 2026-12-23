@@ -77,7 +77,7 @@ void local_storage_save(const std::string& origin, const std::string& json) {
 void local_storage_clear() {
     std::lock_guard<std::mutex> lock(g_mutex);
     memory().clear();
-    if (storage_dir().empty()) return;
+    if (private_mode() || storage_dir().empty()) return;
     std::error_code ec;
     std::filesystem::remove_all(storage_dir(), ec);
 }

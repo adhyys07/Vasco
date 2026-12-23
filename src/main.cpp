@@ -17,6 +17,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "css/animation.h"
 #include "css/cascade.h"
 #include "css/css.h"
@@ -37,11 +43,44 @@
 #include "ui/settings.h"
 #include "js/js.h"
 #include "ext/extensions.h"
+#include "media/media.h"
 
 namespace {
 
 const char* kDefaultUrl = "http://info.cern.ch/hypertext/WWW/TheProject.html";
 constexpr int kLineScroll = 60;
+
+std::string g_self_name = "minibrowser";
+
+const char* app_title() {
+    return private_mode() ? "minibrowser (Incognito)" : "minibrowser";
+}
+
+bool launch_incognito_window() {
+    char* base = SDL_GetBasePath();
+    std::string exe = std::string(base ? base : "") + g_self_name;
+    SDL_free(base);
+#ifdef _WIN32
+    std::string quoted = "\"" + exe + "\"";
+    auto pid = _spawnl(_P_NOWAIT, exe.c_str(), quoted.c_str(), "--incognito", (const char*)nullptr);
+    if (pid == -1) {
+        std::printf("could not open an incognito window: %s\n", exe.c_str());
+        return false;
+    }
+    return true;
+#else
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(exe.c_str(), exe.c_str(), "--incognito", (char*)nullptr);
+        _exit(127);
+    }
+    if (pid < 0) {
+        std::printf("could not open an incognito window: %s\n", exe.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
 
 std::string escape_html(const std::string& text) {
     std::string out;
@@ -133,6 +172,32 @@ bool is_google_search(const Url& url) {
     bool google = h == "google.com" || h.rfind("google.", 0) == 0 || h.rfind("www.google.", 0) == 0;
     bool search = url.path == "/search" || url.path.rfind("/search?", 0) == 0;
     return google && search && query_param(url.path, "tbm").empty() && query_param(url.path, "udm").empty();
+}
+
+// youtube.com and youtu.be links, opened on a privacy front-end (an Invidious instance) whose
+// watch pages play the video in a plain <video> element.
+bool youtube_redirect(const Url& url, const std::string& frontend, Url& out) {
+    static const char* const kHosts[] = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
+                                         "www.youtube-nocookie.com", "youtube-nocookie.com"};
+    bool known = false;
+    for (const char* h : kHosts) known = known || url.host == h;
+    if (!known || (url.scheme != "http" && url.scheme != "https")) return false;
+    std::string route = url.path.substr(0, url.path.find_first_of("?#"));
+    std::string query = url.path.substr(route.size());
+    std::string extra = query.size() > 1 && query[0] == '?' ? "&" + query.substr(1) : "";
+    std::string target;
+    if (url.host == "youtu.be") {
+        if (route.size() < 2) return false;
+        target = "/watch?v=" + route.substr(1) + extra;
+    } else if (route.rfind("/shorts/", 0) == 0 || route.rfind("/live/", 0) == 0) {
+        std::string id = route.substr(route.find('/', 1) + 1);
+        if (id.empty()) return false;
+        target = "/watch?v=" + id + extra;
+    } else {
+        target = url.path;
+    }
+    std::string err;
+    return parse_url("https://" + frontend + target, out, err);
 }
 
 // Shown instead of Google's block page, whose reCAPTCHA cannot run here.
@@ -625,6 +690,12 @@ std::string settings_page(const Settings& s, const std::string& notice) {
     html += "</select></div><div class=\"row\"><input type=\"checkbox\" name=\"redirect_google\" value=\"1\"" +
             checked_attr(s.redirect_google) +
             "> Send Google searches to this search engine (Google blocks Vasco with a CAPTCHA)</div>"
+            "<h2>Video</h2><div class=\"row\"><input type=\"checkbox\" name=\"redirect_youtube\" value=\"1\"" +
+            checked_attr(s.redirect_youtube) +
+            "> Open YouTube links on a privacy front-end (Invidious), which plays videos in a plain video player"
+            "<br>Front-end address <input type=\"text\" name=\"youtube_frontend\" size=\"30\" value=\"" +
+            escape_html(s.youtube_frontend) +
+            "\"> <span class=\"muted\">(any Invidious instance, such as yewtu.be)</span></div>"
             "<h2>Ads and trackers</h2><div class=\"row\"><input type=\"checkbox\" name=\"block_ads\" value=\"1\"" +
             checked_attr(s.block_ads) + "> Block ads and trackers <span class=\"muted\">(" +
             std::to_string(adblock_rule_count()) + " rules, " + std::to_string(adblock_blocked_count()) +
@@ -793,7 +864,7 @@ struct FontJobs {
     int running = 0;
 };
 
-struct Browser {
+struct Browser : LayoutBridge {
     Renderer renderer;
     Chrome chrome;
     std::unique_ptr<Node> document;
@@ -828,6 +899,7 @@ struct Browser {
     ImageMap image_map;
     bool images_dirty = true;
     Animator animator;
+    MediaManager media;
     int mouse_x = -1;
     int mouse_y = -1;
     int favicon = -2;
@@ -838,6 +910,13 @@ struct Browser {
     Settings settings;
     int zoom = 100;
     int layout_generation = 0;
+    std::unordered_map<const Node*, LayoutBox> js_boxes;
+    int js_boxes_generation = -1;
+    bool layout_settled = false;
+    bool flushing_for_js = false;
+    uint32_t js_flush_window = 0;
+    double js_flush_spent = 0;
+    int scroll_reported = 0;
     DisplayList zoomed_list;
     int zoomed_generation = -1;
     int zoomed_zoom = -1;
@@ -1154,6 +1233,13 @@ struct Browser {
                 url = other;
             }
         }
+        Url frontend_url;
+        if (!form && settings.redirect_youtube && !settings.youtube_frontend.empty() &&
+            youtube_redirect(url, settings.youtube_frontend, frontend_url)) {
+            std::printf("YouTube link opened on %s: %s\n", settings.youtube_frontend.c_str(),
+                        frontend_url.to_string().c_str());
+            url = frontend_url;
+        }
         chrome.set_url(url.to_string());
 
         std::string internal;
@@ -1219,7 +1305,7 @@ struct Browser {
             trusted_page = true;
         } else if (ok) {
             show(response.body, final_url, push_history);
-            if (final_url.scheme == "http" || final_url.scheme == "https") {
+            if (!private_mode() && (final_url.scheme == "http" || final_url.scheme == "https")) {
                 settings.add_history(final_url.to_string(), page_title);
             }
         } else {
@@ -1319,6 +1405,7 @@ struct Browser {
 
         styles.clear();
         display_list = DisplayList{};
+        media.clear();
         js.reset();
         images.clear();
         image_map.clear();
@@ -1334,6 +1421,9 @@ struct Browser {
 
         int w = 0, h = 0;
         viewport(w, h);
+        layout_settled = false;
+        js_boxes.clear();
+        js_boxes_generation = -1;
         js.start(document.get(), current, w, h);
         bool sheets_changed = false;
         js.take_dirty(sheets_changed);
@@ -1352,13 +1442,15 @@ struct Browser {
         load_stylesheets();
         find_meta_refresh();
         relayout();
+        layout_settled = true;
+        scroll_reported = scroll;
     }
 
     void update_title() {
         const Node* title = find_first(document.get(), "title");
         page_title = title ? collapse_whitespace(text_content(title)) : "";
         std::string shown = page_title.empty() ? current.to_string() : page_title;
-        renderer.set_title(shown.empty() ? "minibrowser" : shown + " - minibrowser");
+        renderer.set_title(shown.empty() ? std::string(app_title()) : shown + " - " + app_title());
     }
 
     void navigate(const std::string& typed) {
@@ -1427,13 +1519,56 @@ struct Browser {
         poll_navigation();
         poll_fonts();
         if (nav.job) needs_paint = true;
+        if (document && layout_settled && scroll != scroll_reported) {
+            scroll_reported = scroll;
+            js.fire(document.get(), "scroll", true, false);
+        }
         js.run_timers();
         extensions.run_timers();
         after_js();
         tick_animations();
         deliver_motion_events();
+        tick_media();
     }
 
+    void tick_media() {
+        if (media.tick()) needs_paint = true;
+        if (media.take_layout_dirty()) relayout();
+        if (!media.has_events()) return;
+        for (const MediaManager::Event& e : media.take_events()) js.fire(e.node, e.type, false, false);
+        after_js();
+    }
+
+    bool media_click(int x, int doc_y) {
+        media.user_activated();
+        const std::vector<RectCmd>& rects = display_list.rects;
+        for (auto it = rects.rbegin(); it != rects.rend(); ++it) {
+            const RectCmd& r = *it;
+            if (r.video < 0) continue;
+            int y = r.fixed ? doc_y - scroll : doc_y;
+            if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) continue;
+            MediaInfo info = media.info(r.video);
+            if (!info.controls && !info.audio) return false;
+            MediaControls c = media_controls(r.x, r.y, r.w, r.h, info.audio);
+            if (c.play.contains(x, y)) {
+                media.toggle(r.video);
+            } else if (c.mute.contains(x, y)) {
+                media.set_muted(r.video, !info.muted);
+            } else if (c.bar.contains(x, y)) {
+                if (c.track.w > 0 && info.duration > 0 && x >= c.track.x - 6 && x <= c.track.x + c.track.w + 6) {
+                    double f = std::clamp((x - c.track.x) / (double)c.track.w, 0.0, 1.0);
+                    media.seek(r.video, f * info.duration);
+                }
+            } else if (!info.audio) {
+                media.toggle(r.video);
+            }
+            tick_media();
+            needs_paint = true;
+            return true;
+        }
+        return false;
+    }
+ 
     // Animation and transition events, and "finish" for element.animate(), go to the page's scripts.
     void deliver_motion_events() {
         std::vector<Animator::MotionEvent> events = animator.take_events();
@@ -1459,6 +1594,8 @@ struct Browser {
         delay = merge(delay, animator.next_frame_delay(animation_clock_ms()));
         if (animator.has_events()) delay = 0;
         delay = merge(delay, images.next_frame_delay());
+        delay = merge(delay, media.next_delay());
+        if (media.has_events()) delay = 0;
         if (nav.job) delay = merge(delay, 150);
         return delay;
     }
@@ -1612,6 +1749,7 @@ struct Browser {
         image_map.clear();
         if (!document) return;
         if (favicon == -2) request_favicon();
+        std::unordered_set<const Node*> media_nodes;
         std::vector<const Node*> stack{document.get()};
         while (!stack.empty()) {
             const Node* node = stack.back();
@@ -1630,6 +1768,17 @@ struct Browser {
                     std::string markup;
                     svg_markup(node, hex_color(s.color), markup, 0);
                     entry.content = image_ref(images.request_svg(markup));
+                    any = true;
+                    descend = false;
+                } else if (node->tag == "video" || node->tag == "audio") {
+                    entry.media = media.ensure(node, current);
+                    MediaInfo info = media.info(entry.media);
+                    entry.media_w = info.width;
+                    entry.media_h = info.height;
+                    if (node->tag == "video" && !trim(node->attr("poster")).empty()) {
+                        entry.content = image_ref(request_image(node->attr("poster")));
+                    }
+                    media_nodes.insert(node);
                     any = true;
                     descend = false;
                 }
@@ -1652,6 +1801,7 @@ struct Browser {
             }
             for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) stack.push_back(it->get());
         }
+        media.sweep(media_nodes);
         show_favicon();
     }
 
@@ -1659,6 +1809,11 @@ struct Browser {
         for (auto& entry : image_map) {
             if (entry.second.content.id >= 0) entry.second.content = image_ref(entry.second.content.id);
             if (entry.second.background.id >= 0) entry.second.background = image_ref(entry.second.background.id);
+            if (entry.second.media >= 0) {
+                MediaInfo info = media.info(entry.second.media);
+                entry.second.media_w = info.width;
+                entry.second.media_h = info.height;
+            }
         }
     }
 
@@ -1691,6 +1846,16 @@ struct Browser {
         }
         show_favicon();
         after_js(true);
+    }
+
+    void start_media() {
+        media.start([](const Url& url, const Url& referer, long long first, long long last, HttpResponse& out,
+                       Url& final_url, std::string& err) {
+            return http_get_range(url, first, last, &referer, out, final_url, err);
+        }, g_wake_event);
+        renderer.set_media(&media);
+        js.set_media(&media);
+        js.set_layout(this);
     }
 
     void start_extensions() {
@@ -1739,6 +1904,320 @@ struct Browser {
         }
         return css_changed;
     }
+
+    // Layout for the page's JavaScript. A script that changes the page and then measures it gets a
+    // fresh layout. Those layouts may take up to 50 ms of every 200 ms, so a script that measures in
+    // a loop on a big page cannot freeze the window; past that it sees the last layout.
+    void flush_for_js() {
+        if (!layout_settled || flushing_for_js || !document) return;
+        uint32_t now = SDL_GetTicks();
+        if (now - js_flush_window >= 200) {
+            js_flush_window = now;
+            js_flush_spent = 0;
+        }
+        if (js_flush_spent >= 50) return;
+        bool sheets_changed = false;
+        if (!js.take_dirty(sheets_changed)) return;
+        uint64_t started = SDL_GetPerformanceCounter();
+        flushing_for_js = true;
+        if (sheets_changed) load_stylesheets();
+        if (focused_control && !is_connected(focused_control, document.get())) {
+            focused_control = nullptr;
+            SDL_StopTextInput();
+        }
+        update_title();
+        styled_width = styled_height = -1;
+        relayout();
+        flushing_for_js = false;
+        js_flush_spent += (double)(SDL_GetPerformanceCounter() - started) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+    }
+
+    // Each element's border box, read back from the display list: blocks and atomic boxes leave an
+    // exact marker; inline elements get the union of their text, and wrappers without a box of their
+    // own the union of their content.
+    void build_js_boxes() {
+        if (js_boxes_generation == layout_generation) return;
+        js_boxes_generation = layout_generation;
+        js_boxes.clear();
+        std::unordered_set<const Node*> exact;
+        auto add = [&](const Node* node, int x, int y, int w, int h, bool fixed, bool is_exact) {
+            if (!node || node->type != NodeType::Element) return;
+            LayoutBox fresh;
+            fresh.x = x;
+            fresh.y = y;
+            fresh.w = std::max(0, w);
+            fresh.h = std::max(0, h);
+            fresh.fixed = fixed;
+            auto it = js_boxes.find(node);
+            if (it == js_boxes.end()) {
+                js_boxes.emplace(node, fresh);
+                if (is_exact) exact.insert(node);
+                return;
+            }
+            bool had = exact.count(node) > 0;
+            if (is_exact && !had) {
+                it->second = fresh;
+                exact.insert(node);
+                return;
+            }
+            if (!is_exact && had) return;
+            LayoutBox& b = it->second;
+            int right = std::max(b.x + b.w, fresh.x + fresh.w);
+            int bottom = std::max(b.y + b.h, fresh.y + fresh.h);
+            b.x = std::min(b.x, fresh.x);
+            b.y = std::min(b.y, fresh.y);
+            b.w = right - b.x;
+            b.h = bottom - b.y;
+        };
+        for (const RectCmd& r : display_list.rects) {
+            if (!r.node) continue;
+            bool pseudo = r.node->type == NodeType::Element && r.node->tag.compare(0, 2, "::") == 0;
+            add(real_node(r.node), r.x, r.y, r.w, r.h, r.fixed, r.marker && !pseudo);
+        }
+        for (const TextRun& t : display_list.texts) {
+            const Node* node = real_node(t.node);
+            if (node && node->type != NodeType::Element) node = node->parent;
+            add(node, t.x, t.y, t.w, t.h, t.fixed, false);
+        }
+        for (const WidgetBox& wb : display_list.widgets) add(real_node(wb.node), wb.x, wb.y, wb.w, wb.h, wb.fixed, false);
+        std::vector<std::pair<const Node*, LayoutBox>> loose;
+        for (const auto& e : js_boxes) {
+            if (!exact.count(e.first)) loose.push_back(e);
+        }
+        for (const auto& e : loose) {
+            for (const Node* p = e.first->parent; p && p->type == NodeType::Element && !exact.count(p); p = p->parent) {
+                add(p, e.second.x, e.second.y, e.second.w, e.second.h, e.second.fixed, false);
+            }
+        }
+    }
+
+    bool layout_box(const Node* node, bool flush, LayoutBox& out) override {
+        if (flush) flush_for_js();
+        build_js_boxes();
+        auto it = js_boxes.find(node);
+        if (it == js_boxes.end()) return false;
+        out = it->second;
+        auto st = styles.find(node);
+        if (st != styles.end()) {
+            int cw = 0;
+            for (const Node* p = node->parent; p && cw <= 0; p = p->parent) {
+                auto pb = js_boxes.find(p);
+                if (pb != js_boxes.end()) cw = pb->second.w;
+            }
+            for (int i = 0; i < 4; i++) {
+                out.border[i] = std::max(0, st->second.border_width[i]);
+                out.padding[i] = std::max(0, st->second.padding[i].resolve(cw));
+            }
+        }
+        return true;
+    }
+
+    int layout_scroll() override { return scroll; }
+
+    void layout_scroll_to(int y) override {
+        flush_for_js();
+        int before = scroll;
+        scroll = y;
+        clamp_scroll();
+        if (scroll != before) needs_paint = true;
+    }
+
+    int layout_height() override {
+        flush_for_js();
+        return display_list.height;
+    }
+
+    bool layout_box_scroll(const Node* node, int& offset, int& extent) override {
+        flush_for_js();
+        for (const ScrollBox& sb : display_list.scrollers) {
+            if (sb.node != node) continue;
+            offset = sb.offset;
+            extent = sb.extent;
+            return true;
+        }
+        return false;
+    }
+
+    void layout_set_box_scroll(const Node* node, int offset) override {
+        int& slot = box_scroll[node];
+        int value = std::max(0, offset);
+        if (slot == value) return;
+        slot = value;
+        if (layout_settled && !flushing_for_js) relayout();
+    }
+
+    const Node* layout_element_at(int x, int y) override {
+        flush_for_js();
+        int w = 0, h = 0;
+        viewport(w, h);
+        if (x < 0 || y < 0 || x >= w || y >= h) return nullptr;
+        const Node* node = hit_test(x, y + scroll).node;
+        while (node && node->type != NodeType::Element) node = node->parent;
+        if (!node && document) node = find_first(document.get(), "body");
+        return node;
+    }
+
+    static std::string css_color(uint32_t c) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "rgb(%u, %u, %u)", (unsigned)((c >> 16) & 255), (unsigned)((c >> 8) & 255),
+                      (unsigned)(c & 255));
+        return buf;
+    }
+
+    static std::string css_px(double v) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%gpx", std::round(v * 100) / 100);
+        return buf;
+    }
+
+    static const char* css_align(FlexAlign a) {
+        switch (a) {
+            case FlexAlign::Start: return "flex-start";
+            case FlexAlign::End: return "flex-end";
+            case FlexAlign::Center: return "center";
+            case FlexAlign::Stretch: return "stretch";
+            case FlexAlign::Baseline: return "baseline";
+            case FlexAlign::SpaceBetween: return "space-between";
+            case FlexAlign::SpaceAround: return "space-around";
+            case FlexAlign::SpaceEvenly: return "space-evenly";
+            case FlexAlign::Auto: return "auto";
+            default: return "normal";
+        }
+    }
+
+    bool layout_style(const Node* node, std::vector<std::pair<std::string, std::string>>& out) override {
+        flush_for_js();
+        auto it = styles.find(node);
+        if (it == styles.end()) return false;
+        const ComputedStyle& s = it->second;
+        build_js_boxes();
+        auto own = js_boxes.find(node);
+        int cw = 0;
+        for (const Node* p = node->parent; p && cw <= 0; p = p->parent) {
+            auto pb = js_boxes.find(p);
+            if (pb != js_boxes.end()) cw = pb->second.w;
+        }
+        if (cw <= 0) {
+            int vh = 0;
+            viewport(cw, vh);
+        }
+        auto add = [&](const char* k, const std::string& v) { out.emplace_back(k, v); };
+        auto len = [&](const Length& l, const char* automatic) {
+            return l.is_auto() ? std::string(automatic) : css_px(l.px + l.percent * cw / 100.0);
+        };
+
+        std::string display;
+        if (s.display == DisplayKind::None) display = "none";
+        else if (s.flex_container) display = s.display == DisplayKind::Inline ? "inline-flex" : "flex";
+        else if (s.grid_container) display = s.display == DisplayKind::Inline ? "inline-grid" : "grid";
+        else if (s.table_cell) display = "table-cell";
+        else if (s.display == DisplayKind::ListItem) display = "list-item";
+        else if (s.display == DisplayKind::Block) display = "block";
+        else display = s.atomic ? "inline-block" : "inline";
+        add("display", display);
+        static const char* const positions[] = {"static", "relative", "absolute", "fixed", "sticky"};
+        add("position", positions[(int)s.position]);
+        add("visibility", s.visible ? "visible" : "hidden");
+        char num[32];
+        std::snprintf(num, sizeof(num), "%g", s.opacity);
+        add("opacity", num);
+        add("color", css_color(s.color));
+        add("background-color", s.has_background ? css_color(s.background) : "rgba(0, 0, 0, 0)");
+        add("background-image", s.background_image.url.empty() ? (s.gradient ? "linear-gradient()" : "none")
+                                                                : "url(\"" + s.background_image.url + "\")");
+        add("font-size", css_px(s.font_px));
+        add("font-weight", std::to_string(s.bold && s.font_weight < 600 ? 700 : s.font_weight));
+        add("font-style", s.italic ? "italic" : "normal");
+        add("font-family", s.mono ? "monospace" : "sans-serif");
+        add("line-height", s.line_height_mode == 0 ? std::string("normal") : css_px(std::round(s.font_px * 1.2)));
+        static const char* const aligns[] = {"left", "center", "right"};
+        add("text-align", aligns[(int)s.text_align]);
+        static const char* const transforms[] = {"none", "uppercase", "lowercase", "capitalize"};
+        add("text-transform", transforms[(int)s.text_transform]);
+        add("white-space", s.pre ? "pre" : s.nowrap ? "nowrap" : "normal");
+        add("text-overflow", s.text_ellipsis ? "ellipsis" : "clip");
+        const char* overflow = s.overflow_scroll ? "auto" : s.overflow_hidden ? "hidden" : "visible";
+        add("overflow", overflow);
+        add("overflow-x", overflow);
+        add("overflow-y", overflow);
+        add("box-sizing", s.border_box ? "border-box" : "content-box");
+        add("z-index", s.position == Position::Static ? std::string("auto") : std::to_string(s.z_index));
+        add("float", s.floating ? (s.float_right ? "right" : "left") : "none");
+        add("flex-direction", s.flex_column ? (s.flex_reverse ? "column-reverse" : "column")
+                                            : (s.flex_reverse ? "row-reverse" : "row"));
+        add("flex-wrap", s.flex_wrap ? "wrap" : "nowrap");
+        add("justify-content", css_align(s.justify_content));
+        add("align-items", css_align(s.align_items));
+        add("align-self", css_align(s.align_self));
+        std::snprintf(num, sizeof(num), "%g", s.flex_grow);
+        add("flex-grow", num);
+        std::snprintf(num, sizeof(num), "%g", s.flex_shrink);
+        add("flex-shrink", num);
+        add("flex-basis", len(s.flex_basis, "auto"));
+        add("order", std::to_string(s.order));
+        add("row-gap", css_px(s.row_gap.resolve(cw)));
+        add("column-gap", css_px(s.column_gap.resolve(cw)));
+        static const char* const fits[] = {"fill", "contain", "cover", "none", "scale-down"};
+        add("object-fit", fits[(int)s.object_fit]);
+        static const char* const sides[] = {"top", "right", "bottom", "left"};
+        int pad[4], border[4];
+        for (int i = 0; i < 4; i++) {
+            pad[i] = std::max(0, s.padding[i].resolve(cw));
+            border[i] = std::max(0, s.border_width[i]);
+            std::string side = sides[i];
+            out.emplace_back("margin-" + side, css_px(s.margin[i].resolve(cw)));
+            out.emplace_back("padding-" + side, css_px(pad[i]));
+            out.emplace_back("border-" + side + "-width", css_px(border[i]));
+            out.emplace_back("border-" + side + "-style", border[i] > 0 ? "solid" : "none");
+            out.emplace_back("border-" + side + "-color", css_color(s.border_color_set[i] ? s.border_color[i] : s.color));
+        }
+        const Length* offsets[] = {&s.top_len, &s.right_len, &s.bottom_len, &s.left_len};
+        for (int i = 0; i < 4; i++) {
+            out.emplace_back(sides[i], s.position == Position::Static ? std::string("auto") : len(*offsets[i], "auto"));
+        }
+        bool sized = own != js_boxes.end() && s.display != DisplayKind::None &&
+                     (s.display != DisplayKind::Inline || s.atomic || s.flex_container || s.grid_container);
+        if (sized) {
+            int w = own->second.w, h = own->second.h;
+            if (!s.border_box) {
+                w -= pad[1] + pad[3] + border[1] + border[3];
+                h -= pad[0] + pad[2] + border[0] + border[2];
+            }
+            add("width", css_px(std::max(0, w)));
+            add("height", css_px(std::max(0, h)));
+        } else {
+            add("width", "auto");
+            add("height", "auto");
+        }
+        add("max-width", len(s.max_width, "none"));
+        add("max-height", len(s.max_height, "none"));
+        add("min-width", "0px");
+        add("min-height", "0px");
+        add("transform", "none");
+        add("pointer-events", "auto");
+        add("direction", "ltr");
+        add("writing-mode", "horizontal-tb");
+        add("animation-name", "none");
+        add("animation-duration", "0s");
+        add("transition-duration", "0s");
+        add("transition-property", "all");
+        add("filter", "none");
+        add("clip-path", "none");
+        add("content", "normal");
+        add("cursor", "auto");
+        return true;
+    }
+
+    std::string layout_variable(const Node* node, const std::string& name) override {
+        auto it = styles.find(node);
+        if (it == styles.end() || !it->second.variables) return "";
+        const std::string* v = it->second.variables->find(name);
+        if (!v) return "";
+        size_t start = v->find_first_not_of(" \t\n\r");
+        return start == std::string::npos ? "" : v->substr(start);
+    }
+
+    int layout_generation_id() override { return layout_generation; }
 
     void relayout() {
         int w = 0, h = 0;
@@ -1840,7 +2319,7 @@ struct Browser {
             }
             for (auto it = display_list.rects.rbegin(); it != display_list.rects.rend(); ++it) {
                 const RectCmd& r = *it;
-                if (r.fixed == fixed && r.node && over(r, r.w, r.h)) {
+                if (!r.marker && r.fixed == fixed && r.node && over(r, r.w, r.h)) {
                     hit.node = real_node(r.node);
                     return hit;
                 }
@@ -2106,6 +2585,7 @@ struct Browser {
                 break;
             }
             case ChromeAction::NewTab: new_tab(); break;
+            case ChromeAction::NewIncognito: launch_incognito_window(); break;
             case ChromeAction::SelectTab: switch_to(chrome.clicked_tab()); break;
             case ChromeAction::CloseTab: close_tab(chrome.clicked_tab()); break;
             case ChromeAction::None: break;
@@ -2276,6 +2756,7 @@ struct Browser {
         }
 
         int doc_y = to_css(mouse_y - kToolbarHeight) + scroll;
+        if (media_click(to_css(mouse_x), doc_y)) return;
         Hit hit = hit_test(to_css(mouse_x), doc_y);
         press(hit.node);
         clear_selection();
@@ -2910,6 +3391,7 @@ struct Browser {
             focused_control = nullptr;
             SDL_StopTextInput();
         }
+        media.clear();
         js.reset();
         animator.reset();
         document.reset();
@@ -2957,7 +3439,7 @@ struct Browser {
         }
         chrome.set_can_go_back(!history.empty());
         chrome.set_can_go_forward(!forward_history.empty());
-        renderer.set_title(page_title.empty() ? "minibrowser" : page_title + " - minibrowser");
+        renderer.set_title(page_title.empty() ? std::string(app_title()) : page_title + " - " + app_title());
         needs_paint = true;
     }
 
@@ -3371,6 +3853,16 @@ struct Browser {
             settings.show_home_button = query_param(path, "home_button") == "1";
             settings.show_link_preview = query_param(path, "link_preview") == "1";
             settings.redirect_google = query_param(path, "redirect_google") == "1";
+            settings.redirect_youtube = query_param(path, "redirect_youtube") == "1";
+            std::string frontend = trim(query_param(path, "youtube_frontend"));
+            if (frontend.rfind("https://", 0) == 0) frontend = frontend.substr(8);
+            if (frontend.rfind("http://", 0) == 0) frontend = frontend.substr(7);
+            while (!frontend.empty() && frontend.back() == '/') frontend.pop_back();
+            if (!frontend.empty() &&
+                frontend.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:") ==
+                    std::string::npos) {
+                settings.youtube_frontend = frontend;
+            }
             settings.block_ads = query_param(path, "block_ads") == "1";
             adblock_set_enabled(settings.block_ads);
             chrome.set_show_home(settings.show_home_button);
@@ -3388,6 +3880,7 @@ struct Browser {
             settings.site_zoom.clear();
             notice = "Zoom reset on all sites.";
         }
+        if (private_mode() && !notice.empty()) notice += " (Incognito: kept only until this window closes.)";
         settings.save();
         return notice;
     }
@@ -3452,6 +3945,10 @@ struct Browser {
                     open_internal("settings");
                     return true;
                 case SDLK_u: view_source(); return true;
+                case SDLK_n:
+                    if (!shift) return false;
+                    launch_incognito_window();
+                    return true;
                 case SDLK_r: reload(); return true;
                 case SDLK_l: focus_address(); return true;
                 case SDLK_t:
@@ -3582,6 +4079,11 @@ void dump_page(const Url& url) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc > 0 && argv[0]) {
+        std::string self = argv[0];
+        size_t slash = self.find_last_of("/\\");
+        g_self_name = slash == std::string::npos ? self : self.substr(slash + 1);
+    }
     Settings startup;
     startup.load();
     std::string url_text = startup.home_page.empty() ? kDefaultUrl : startup.home_page;
@@ -3590,6 +4092,7 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> load_extensions;
     std::vector<std::string> install_extensions;
     bool use_extensions = true;
+    bool incognito = false;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -3614,9 +4117,18 @@ int main(int argc, char* argv[]) {
             install_extensions.push_back(argv[++i]);
         } else if (arg == "--disable-extensions") {
             use_extensions = false;
+        } else if (arg == "--incognito" || arg == "--private" || arg == "--inprivate") {
+            incognito = true;
         } else if (!arg.empty() && arg[0] != '-') {
             url_text = arg;
         }
+    }
+
+    if (incognito) {
+        set_private_mode(true);
+        startup.history.clear();
+        use_extensions = false;
+        std::printf("incognito window: history, cookies, cache and site data will not be saved\n");
     }
 
     Url url;
@@ -3636,6 +4148,7 @@ int main(int argc, char* argv[]) {
     Browser browser;
     browser.settings = startup;
     browser.chrome.set_show_home(startup.show_home_button);
+    browser.chrome.set_incognito(incognito);
     std::string init_err;
     if (!browser.renderer.init(1024, 768, init_err)) {
         std::printf("renderer unavailable: %s\n", init_err.c_str());
@@ -3646,6 +4159,7 @@ int main(int argc, char* argv[]) {
     SDL_StopTextInput();
     g_wake_event = SDL_RegisterEvents(1);
     browser.start_images();
+    browser.start_media();
 
     if (use_extensions) {
         char* base = SDL_GetBasePath();
@@ -3683,6 +4197,7 @@ int main(int argc, char* argv[]) {
             browser.run_timers();
         }
         browser.paint(screenshot.c_str());
+        browser.media.clear();
         browser.renderer.shutdown();
         return 0;
     }
@@ -3814,6 +4329,7 @@ int main(int argc, char* argv[]) {
         if (running && browser.needs_paint) browser.paint();
     }
 
+    browser.media.clear();
     browser.renderer.shutdown();
     return 0;
 }

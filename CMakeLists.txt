@@ -43,6 +43,7 @@ add_executable(minibrowser
   src/ext/json.cpp
   src/ext/package.cpp
   src/ext/extensions.cpp
+  src/media/media.cpp
 
   src/js/extension_prelude.cpp
 )
@@ -154,6 +155,17 @@ else()
   target_include_directories(minibrowser PRIVATE ${SDL2_IMAGE_INCLUDE_DIR})
   target_link_libraries(minibrowser PRIVATE ${SDL2_IMAGE_LIBRARY})
 endif()
+
+if(PkgConfig_FOUND)
+  pkg_check_modules(FFMPEG QUIET libavformat libavcodec libavutil libswresample libswscale)
+endif()
+if(NOT FFMPEG_FOUND)
+  message(FATAL_ERROR "FFmpeg not found. In an MSYS2 shell run: pacman -S mingw-w64-x86_64-ffmpeg")
+endif()
+message(STATUS "FFmpeg: libavcodec ${FFMPEG_libavcodec_VERSION}")
+target_include_directories(minibrowser PRIVATE ${FFMPEG_INCLUDE_DIRS})
+target_link_directories(minibrowser PRIVATE ${FFMPEG_LIBRARY_DIRS})
+target_link_libraries(minibrowser PRIVATE ${FFMPEG_LIBRARIES})
 
 # Image downloads run on worker threads.
 find_package(Threads REQUIRED)

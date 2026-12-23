@@ -7,6 +7,8 @@
 #include <ctime>
 #include <fstream>
 
+#include "net/profile.h"
+
 #ifdef _WIN32
 #include <direct.h>
 #else
@@ -165,6 +167,10 @@ void Settings::load() {
             show_link_preview = value == "1";
         } else if (key == "redirect_google") {
             redirect_google = value == "1";
+        } else if (key == "redirect_youtube") {
+            redirect_youtube = value == "1";
+        } else if (key == "youtube_frontend") {
+            youtube_frontend = value;
         } else if (key == "block_ads") {
             block_ads = value == "1";
         }
@@ -175,6 +181,7 @@ void Settings::load() {
 }
 
 void Settings::save() const {
+    if (private_mode()) return;
     std::string path = settings_path();
     if (path.empty()) return;
     std::string tmp = path + ".tmp";
@@ -187,6 +194,8 @@ void Settings::save() const {
             << "show_home_button=" << (show_home_button ? 1 : 0) << '\n'
             << "show_link_preview=" << (show_link_preview ? 1 : 0) << '\n'
             << "redirect_google=" << (redirect_google ? 1 : 0) << '\n'
+            << "redirect_youtube=" << (redirect_youtube ? 1 : 0) << '\n'
+            << "youtube_frontend=" << clean(youtube_frontend) << '\n'
             << "block_ads=" << (block_ads ? 1 : 0) << '\n';
         for (const auto& zoom : site_zoom) {
             out << "zoom\t" << clean(zoom.first) << '\t' << zoom.second << '\n';

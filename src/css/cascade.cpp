@@ -19,7 +19,7 @@ table, caption, thead, tbody, tfoot, tr, listing, xmp, plaintext, frameset,
 frame { display: block; }
 head, title, script, style, meta, link, base, template, datalist, area, map, param,
 source, track, dialog, col, colgroup, embed, object, iframe, noembed, noframes,
-canvas, video, audio, rp, noscript, [hidden], input[type="hidden"] { display: none; }
+canvas, rp, noscript, [hidden], input[type="hidden"], audio:not([controls]) { display: none; }
 dialog[open] { display: block; }
 li { display: list-item; }
 table { text-align: start; }

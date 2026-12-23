@@ -31,6 +31,7 @@ enum class ChromeAction {
     Settings,
     About,
     NewTab,
+    NewIncognito,
     SelectTab,
     CloseTab,
     Exit
@@ -54,6 +55,7 @@ public:
     }
     void set_bookmarked(bool bookmarked) { bookmarked_ = bookmarked; }
     void set_show_home(bool show) { show_home_ = show; }
+    void set_incognito(bool on) { incognito_ = on; }
     void set_loading(bool loading) { loading_ = loading; }
     bool loading() const { return loading_; }
 
@@ -161,4 +163,6 @@ private:
     int suggestion_ = -1;
     int suggestion_hover_ = -1;
     bool edited_ = false;
+    bool incognito_ = false;
+    Rect incognito_badge_;
 };

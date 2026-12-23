@@ -2,6 +2,7 @@
 #include <atomic>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "net/url.h"
@@ -28,6 +29,14 @@ struct HttpProgress {
     std::atomic<long long> total{-1};
     std::atomic<bool> cancel{false};
 };
+
+bool http_get_range(const Url& url, long long first, long long last, const Url* referer, HttpResponse& out,
+                    Url& final_url, std::string& err);
+
+using HttpHeaders = std::vector<std::pair<std::string, std::string>>;
+
+bool http_fetch(const std::string& method, const Url& url, const std::string& body, const HttpHeaders& headers,
+                const Url* referer, HttpResponse& out, Url& final_url, std::string& err);
 
 void http_set_thread_progress(HttpProgress* progress);
 void http_set_thread_revalidate(bool revalidate);

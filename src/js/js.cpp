@@ -1,13 +1,19 @@
 #include "js/js.h"
 
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <quickjs.h>
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 #include <iterator>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -22,8 +28,28 @@
 #include "net/http.h"
 #include "net/storage.h"
 #include "ext/extensions.h"
+#include "media/media.h"
 
 struct JsState;
+struct World;
+
+struct AsyncHttp {
+    int id = 0;
+    World* world = nullptr;
+    std::string method;
+    Url url;
+    Url referer;
+    std::string body;
+    HttpHeaders headers;
+    HttpProgress progress;
+    std::mutex m;
+    bool started = false;
+    bool done = false;
+    bool ok = false;
+    HttpResponse response;
+    Url final_url;
+    std::string err;
+};
 
 struct World {
     JsState* state = nullptr;
@@ -40,6 +66,10 @@ struct JsState {
     std::vector<std::unique_ptr<World>> worlds;
     ExtensionManager* extensions = nullptr;
     Animator* animator = nullptr;
+    MediaManager* media = nullptr;
+    LayoutBridge* layout = nullptr;
+    std::vector<std::shared_ptr<AsyncHttp>> http_jobs;
+    int next_http = 1;
     std::string phase = "loading";
     Node* document = nullptr;
     Url url;
@@ -96,6 +126,7 @@ struct JsState {
     void ready(const char* state);
 
     void arm_deadline();
+    void pump_http();
     bool evaluate(World* w, const std::string& code, const std::string& name);
     JSValue call_global(World* w, const char* name, int argc, JSValue* argv);
     bool fire(Node* target, const std::string& type, bool bubbles, bool cancelable);
@@ -152,6 +183,21 @@ std::string arg(JSContext* ctx, int argc, JSValueConst* argv, int i) {
 }
 
 JSValue str(JSContext* ctx, const std::string& s) { return JS_NewStringLen(ctx, s.data(), s.size()); }
+
+void bytes_of(JSContext* ctx, JSValueConst value, std::string& out) {
+    size_t size = 0;
+    uint8_t* data = nullptr;
+    if (JS_IsArrayBuffer(value)) {
+        data = JS_GetArrayBuffer(ctx, &size, value);
+    } else if (JS_GetTypedArrayType(value) >= 0) {
+        data = JS_GetUint8Array(ctx, &size, value);
+        if (!data) JS_FreeValue(ctx, JS_GetException(ctx));
+    } else {
+        out = to_std(ctx, value);
+        return;
+    }
+    out.assign(reinterpret_cast<const char*>(data ? data : reinterpret_cast<const uint8_t*>("")), data ? size : 0);
+}
 
 bool is_fragment(const Node* n) { return n->type == NodeType::Element && n->tag == kFragmentTag; }
 
@@ -682,7 +728,302 @@ const ApiFunction kApi[] = {
          local_storage_save(storage_origin(S->url), arg(ctx, argc, argv, 0));
          return JS_UNDEFINED;
      }},
+    {"media_control", 3, API_FN {
+         JsState* S = state_of(ctx);
+         Node* node = argc > 0 ? S->unwrap(argv[0]) : nullptr;
+         double value = 0;
+         if (argc > 2) JS_ToFloat64(ctx, &value, argv[2]);
+         if (!S->media || !node) return JS_NewBool(ctx, false);
+         return JS_NewBool(ctx, S->media->control(node, S->url, arg(ctx, argc, argv, 1), value));
+     }},
+        {"http_start", 4, API_FN {
+         JsState* S = state_of(ctx);
+         auto job = std::make_shared<AsyncHttp>();
+         job->method = upper(arg(ctx, argc, argv, 0));
+         std::string href = arg(ctx, argc, argv, 1);
+         std::string err;
+         if (!resolve_url(S->url, href, job->url, err)) {
+             return JS_ThrowTypeError(ctx, "bad url '%s': %s", href.c_str(), err.c_str());
+         }
+         if (argc > 2 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) bytes_of(ctx, argv[2], job->body);
+         if (argc > 3 && JS_IsArray(argv[3])) {
+             int64_t length = 0;
+             JS_GetLength(ctx, argv[3], &length);
+             for (int64_t i = 0; i + 1 < length; i += 2) {
+                 JSValue k = JS_GetPropertyInt64(ctx, argv[3], i);
+                 JSValue v = JS_GetPropertyInt64(ctx, argv[3], i + 1);
+                 job->headers.push_back({to_std(ctx, k), to_std(ctx, v)});
+                 JS_FreeValue(ctx, k);
+                 JS_FreeValue(ctx, v);
+             }
+         }
+         job->id = S->next_http++;
+         job->world = S->world;
+         job->referer = S->url;
+         S->http_jobs.push_back(job);
+         S->pump_http();
+         return JS_NewInt32(ctx, job->id);
+     }},
+    {"http_poll", 0, API_FN {
+         JsState* S = state_of(ctx);
+         JSValue list = JS_NewArray(ctx);
+         uint32_t n = 0;
+         for (size_t i = 0; i < S->http_jobs.size();) {
+             std::shared_ptr<AsyncHttp> job = S->http_jobs[i];
+             std::lock_guard<std::mutex> lock(job->m);
+             if (job->world != S->world || !job->done) {
+                 i++;
+                 continue;
+             }
+             JSValue r = JS_NewObject(ctx);
+             JS_SetPropertyStr(ctx, r, "id", JS_NewInt32(ctx, job->id));
+             if (job->ok) {
+                 JS_SetPropertyStr(ctx, r, "status", JS_NewInt32(ctx, job->response.status));
+                 JS_SetPropertyStr(ctx, r, "url", str(ctx, job->final_url.to_string()));
+                 JS_SetPropertyStr(ctx, r, "body", JS_NewArrayBufferCopy(
+                     ctx, reinterpret_cast<const uint8_t*>(job->response.body.data()), job->response.body.size()));
+                 JSValue headers = JS_NewObject(ctx);
+                 for (const auto& kv : job->response.headers) {
+                     JS_SetPropertyStr(ctx, headers, kv.first.c_str(), str(ctx, kv.second));
+                 }
+                 JS_SetPropertyStr(ctx, r, "headers", headers);
+             } else {
+                 JS_SetPropertyStr(ctx, r, "error", str(ctx, job->err.empty() ? "network error" : job->err));
+             }
+             JS_SetPropertyUint32(ctx, list, n++, r);
+             S->http_jobs.erase(S->http_jobs.begin() + (long)i);
+         }
+         S->pump_http();
+         S->arm_deadline();
+         return list;
+     }},
+    {"http_cancel", 1, API_FN {
+         JsState* S = state_of(ctx);
+         int32_t id = 0;
+         if (argc > 0) JS_ToInt32(ctx, &id, argv[0]);
+         for (size_t i = 0; i < S->http_jobs.size(); i++) {
+             if (S->http_jobs[i]->id != id) continue;
+             S->http_jobs[i]->progress.cancel = true;
+             S->http_jobs.erase(S->http_jobs.begin() + (long)i);
+             break;
+         }
+         S->pump_http();
+         return JS_UNDEFINED;
+     }},
+    {"bytes", 3, API_FN {
+         std::string op = arg(ctx, argc, argv, 0);
+         std::string data;
+         if (op == "decode") {
+             if (argc > 1) bytes_of(ctx, argv[1], data);
+             return str(ctx, data);
+         }
+         if (op == "encode") {
+             data = arg(ctx, argc, argv, 1);
+             return JS_NewArrayBufferCopy(ctx, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+         }
+         if (op == "base64") {
+             if (argc > 1) bytes_of(ctx, argv[1], data);
+             static const char* const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+             std::string out;
+             out.reserve((data.size() + 2) / 3 * 4);
+             for (size_t i = 0; i < data.size(); i += 3) {
+                 uint32_t v = (uint8_t)data[i] << 16;
+                 if (i + 1 < data.size()) v |= (uint8_t)data[i + 1] << 8;
+                 if (i + 2 < data.size()) v |= (uint8_t)data[i + 2];
+                 out += chars[(v >> 18) & 63];
+                 out += chars[(v >> 12) & 63];
+                 out += i + 1 < data.size() ? chars[(v >> 6) & 63] : '=';
+                 out += i + 2 < data.size() ? chars[v & 63] : '=';
+             }
+             return str(ctx, out);
+         }
+         if (op == "random") {
+             int32_t n = 0;
+             if (argc > 1) JS_ToInt32(ctx, &n, argv[1]);
+             if (n < 0 || n > 65536) return JS_ThrowRangeError(ctx, "getRandomValues: too many bytes");
+             std::string out((size_t)n, '\0');
+             if (n > 0 && RAND_bytes(reinterpret_cast<unsigned char*>(&out[0]), n) != 1) {
+                 return JS_ThrowInternalError(ctx, "no random numbers available");
+             }
+             return JS_NewArrayBufferCopy(ctx, reinterpret_cast<const uint8_t*>(out.data()), out.size());
+         }
+         if (op == "digest") {
+             if (argc > 1) bytes_of(ctx, argv[1], data);
+             std::string name = upper(arg(ctx, argc, argv, 2));
+             const EVP_MD* md = name == "SHA-1" ? EVP_sha1() : name == "SHA-256" ? EVP_sha256()
+                              : name == "SHA-384" ? EVP_sha384() : name == "SHA-512" ? EVP_sha512() : nullptr;
+             if (!md) return JS_ThrowTypeError(ctx, "digest: %s is not supported", name.c_str());
+             unsigned char out[EVP_MAX_MD_SIZE];
+             unsigned int len = 0;
+             if (EVP_Digest(data.data(), data.size(), out, &len, md, nullptr) != 1) {
+                 return JS_ThrowInternalError(ctx, "digest failed");
+             }
+             return JS_NewArrayBufferCopy(ctx, out, len);
+         }
+         return JS_ThrowTypeError(ctx, "bytes: unknown operation %s", op.c_str());
+     }},
+    {"mse", 4, API_FN {
+         JsState* S = state_of(ctx);
+         if (!S->media) return JS_ThrowTypeError(ctx, "media playback is not available");
+         MediaManager& m = *S->media;
+         std::string op = arg(ctx, argc, argv, 0);
+         auto num = [&](int i) {
+             double v = 0;
+             if (i < argc) JS_ToFloat64(ctx, &v, argv[i]);
+             return v;
+         };
+         auto id = [&](int i) { return (int)num(i); };
+         if (op == "supported") return JS_NewBool(ctx, MediaManager::mse_supported(arg(ctx, argc, argv, 1)));
+         if (op == "create") return JS_NewInt32(ctx, m.mse_create());
+         if (op == "url") {
+             m.mse_register_url(id(1), arg(ctx, argc, argv, 2));
+             return JS_UNDEFINED;
+         }
+         if (op == "blob") {
+             std::string data;
+             if (argc > 2) bytes_of(ctx, argv[2], data);
+             m.blob_register(arg(ctx, argc, argv, 1), std::move(data));
+             return JS_UNDEFINED;
+         }
+         if (op == "revoke") {
+             m.blob_revoke(arg(ctx, argc, argv, 1));
+             return JS_UNDEFINED;
+         }
+         if (op == "attach") {
+             Node* node = argc > 1 ? S->unwrap(argv[1]) : nullptr;
+             return JS_NewBool(ctx, m.mse_attach(node, id(2), arg(ctx, argc, argv, 3)));
+         }
+         if (op == "detach") m.mse_detach(id(1));
+         else if (op == "add") return JS_NewInt32(ctx, m.mse_add(id(1), arg(ctx, argc, argv, 2)));
+         else if (op == "append") {
+             std::string data;
+             if (argc > 2) bytes_of(ctx, argv[2], data);
+             return JS_NewBool(ctx, m.mse_append(id(1), reinterpret_cast<const uint8_t*>(data.data()), data.size()));
+         } else if (op == "pending") return JS_NewInt32(ctx, m.mse_pending(id(1)));
+         else if (op == "buffered") {
+             JSValue list = JS_NewArray(ctx);
+             uint32_t n = 0;
+             for (const auto& r : m.mse_buffered(id(1))) {
+                 JS_SetPropertyUint32(ctx, list, n++, JS_NewFloat64(ctx, r.first));
+                 JS_SetPropertyUint32(ctx, list, n++, JS_NewFloat64(ctx, r.second));
+             }
+             return list;
+         } else if (op == "remove") m.mse_remove(id(1), num(2), num(3));
+         else if (op == "abort") m.mse_abort(id(1));
+         else if (op == "set") m.mse_set(id(1), arg(ctx, argc, argv, 2), num(3));
+         else if (op == "type") return JS_NewBool(ctx, m.mse_change_type(id(1), arg(ctx, argc, argv, 2)));
+         else if (op == "drop") m.mse_remove_buffer(id(1));
+         else if (op == "duration") m.mse_duration(id(1), num(2));
+         else if (op == "end") m.mse_end(id(1));
+         else return JS_ThrowTypeError(ctx, "mse: unknown operation %s", op.c_str());
+         return JS_UNDEFINED;
+     }},
+    {"media_state", 1, API_FN {
+         JsState* S = state_of(ctx);
+         Node* node = argc > 0 ? S->unwrap(argv[0]) : nullptr;
+         if (!S->media || !node) return JS_NULL;
+         MediaInfo i = S->media->state(node);
+         JSValue o = JS_NewObject(ctx);
+         auto num = [&](const char* key, double v) { JS_SetPropertyStr(ctx, o, key, JS_NewFloat64(ctx, v)); };
+         auto flag = [&](const char* key, bool v) { JS_SetPropertyStr(ctx, o, key, JS_NewBool(ctx, v)); };
+         flag("exists", i.exists);
+         flag("paused", i.paused);
+         flag("ended", i.ended);
+         flag("seeking", i.seeking);
+         flag("muted", i.muted);
+         num("currentTime", i.current);
+         num("duration", i.duration);
+         num("bufferedEnd", i.buffered_end);
+         num("volume", i.volume);
+         num("rate", i.rate);
+         num("readyState", i.ready_state);
+         num("networkState", i.network_state);
+         num("videoWidth", i.width);
+         num("videoHeight", i.height);
+         num("error", i.error);
+         flag("mse", i.mse);
+         JSValue ranges = JS_NewArray(ctx);
+         uint32_t count = 0;
+         for (const auto& r : i.buffered) {
+             JS_SetPropertyUint32(ctx, ranges, count++, JS_NewFloat64(ctx, r.first));
+             JS_SetPropertyUint32(ctx, ranges, count++, JS_NewFloat64(ctx, r.second));
+         }
+         JS_SetPropertyStr(ctx, o, "buffered", ranges);
+         JS_SetPropertyStr(ctx, o, "src", str(ctx, i.src));
+         JS_SetPropertyStr(ctx, o, "errorMessage", str(ctx, i.error_text));
+         return o;
+     }},
     {"http", 4, api_http},
+    {"layout_box", 2, API_FN {
+         JsState* S = state_of(ctx);
+         Node* node = argc > 0 ? S->unwrap(argv[0]) : nullptr;
+         bool flush = argc < 2 || JS_ToBool(ctx, argv[1]);
+         LayoutBox b;
+         if (!S->layout || !node || !S->layout->layout_box(node, flush, b)) return JS_NULL;
+         JSValue a = JS_NewArray(ctx);
+         int values[13] = {b.x, b.y, b.w, b.h, b.fixed ? 1 : 0, b.border[0], b.border[1], b.border[2], b.border[3],
+                           b.padding[0], b.padding[1], b.padding[2], b.padding[3]};
+         for (uint32_t i = 0; i < 13; i++) JS_SetPropertyUint32(ctx, a, i, JS_NewInt32(ctx, values[i]));
+         return a;
+     }},
+    {"layout_scroll", 1, API_FN {
+         JsState* S = state_of(ctx);
+         if (!S->layout) return JS_NewInt32(ctx, 0);
+         if (argc > 0 && !JS_IsUndefined(argv[0])) {
+             double y = 0;
+             JS_ToFloat64(ctx, &y, argv[0]);
+             if (std::isfinite(y)) S->layout->layout_scroll_to((int)std::lround(y));
+         }
+         return JS_NewInt32(ctx, S->layout->layout_scroll());
+     }},
+    {"layout_height", 0, API_FN {
+         JsState* S = state_of(ctx);
+         return JS_NewInt32(ctx, S->layout ? S->layout->layout_height() : 0);
+     }},
+    {"layout_box_scroll", 2, API_FN {
+         JsState* S = state_of(ctx);
+         Node* node = argc > 0 ? S->unwrap(argv[0]) : nullptr;
+         if (!S->layout || !node) return JS_NULL;
+         if (argc > 1 && !JS_IsUndefined(argv[1])) {
+             double v = 0;
+             JS_ToFloat64(ctx, &v, argv[1]);
+             if (std::isfinite(v)) S->layout->layout_set_box_scroll(node, (int)std::lround(v));
+         }
+         int offset = 0, extent = 0;
+         if (!S->layout->layout_box_scroll(node, offset, extent)) return JS_NULL;
+         JSValue a = JS_NewArray(ctx);
+         JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, offset));
+         JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, extent));
+         return a;
+     }},
+    {"layout_at", 2, API_FN {
+         JsState* S = state_of(ctx);
+         double x = 0, y = 0;
+         if (argc > 0) JS_ToFloat64(ctx, &x, argv[0]);
+         if (argc > 1) JS_ToFloat64(ctx, &y, argv[1]);
+         if (!S->layout || !std::isfinite(x) || !std::isfinite(y)) return JS_NULL;
+         const Node* node = S->layout->layout_element_at((int)x, (int)y);
+         return node ? S->wrap(const_cast<Node*>(node)) : JS_NULL;
+     }},
+    {"layout_style", 1, API_FN {
+         JsState* S = state_of(ctx);
+         Node* node = argc > 0 ? S->unwrap(argv[0]) : nullptr;
+         std::vector<std::pair<std::string, std::string>> props;
+         if (!S->layout || !node || !S->layout->layout_style(node, props)) return JS_NULL;
+         JSValue o = JS_NewObject(ctx);
+         for (const auto& p : props) JS_SetPropertyStr(ctx, o, p.first.c_str(), str(ctx, p.second));
+         return o;
+     }},
+    {"layout_var", 2, API_FN {
+         JsState* S = state_of(ctx);
+         Node* node = argc > 0 ? S->unwrap(argv[0]) : nullptr;
+         if (!S->layout || !node) return str(ctx, "");
+         return str(ctx, S->layout->layout_variable(node, arg(ctx, argc, argv, 1)));
+     }},
+    {"layout_gen", 0, API_FN {
+         JsState* S = state_of(ctx);
+         return JS_NewInt32(ctx, S->layout ? S->layout->layout_generation_id() : 0);
+     }},
     {"viewport", 0, API_FN {
          JsState* S = state_of(ctx);
          JSValue size = JS_NewArray(ctx);
@@ -749,6 +1090,8 @@ int interrupt_handler(JSRuntime*, void* opaque) {
 }  // namespace
 
 JsState::~JsState() {
+    for (auto& job : http_jobs) job->progress.cancel = true;
+    http_jobs.clear();
     for (auto& w : worlds) {
         for (auto& kv : w->wrappers) JS_FreeValue(w->ctx, kv.second);
         w->wrappers.clear();
@@ -1283,6 +1626,38 @@ void JsState::ready(const char* state) {
 
 void JsState::arm_deadline() { deadline = std::chrono::steady_clock::now() + kTimeLimit; }
 
+
+void JsState::pump_http() {
+    int active = 0;
+    for (auto& job : http_jobs) {
+        std::lock_guard<std::mutex> lock(job->m);
+        if (job->started && !job->done) active++;
+    }
+    for (auto& job : http_jobs) {
+        if (active >= 6) break;
+        {
+            std::lock_guard<std::mutex> lock(job->m);
+            if (job->started) continue;
+            job->started = true;
+        }
+        active++;
+        std::thread([job] {
+            http_set_thread_progress(&job->progress);
+            HttpResponse response;
+            Url final_url;
+            std::string err;
+            bool ok = http_fetch(job->method, job->url, job->body, job->headers, &job->referer, response, final_url, err);
+            http_set_thread_progress(nullptr);
+            std::lock_guard<std::mutex> lock(job->m);
+            job->done = true;
+            job->ok = ok;
+            job->response = std::move(response);
+            job->final_url = final_url;
+            job->err = err;
+        }).detach();
+    }
+}
+
 bool JsState::evaluate(World* w, const std::string& code, const std::string& name) {
     use(w);
     arm_deadline();
@@ -1376,6 +1751,16 @@ void JsEngine::set_animator(Animator* animator) {
     if (state_) state_->animator = animator;
 }
 
+void JsEngine::set_media(MediaManager* media) {
+    media_ = media;
+    if (state_) state_->media = media;
+}
+
+void JsEngine::set_layout(LayoutBridge* layout) {
+    layout_ = layout;
+    if (state_) state_->layout = layout;
+}
+
 void JsEngine::reset() { state_.reset(); }
 
 void JsEngine::start(Node* document, const Url& url, int viewport_width, int viewport_height,
@@ -1391,6 +1776,8 @@ void JsEngine::start(Node* document, const Url& url, int viewport_width, int vie
     auto state = std::make_unique<JsState>();
     state->extensions = extensions_;
     state->animator = animator_;
+    state->media = media_;
+    state->layout = layout_;
     if (!state->init(document, url, viewport_width, viewport_height, main_extension, main_role)) {
         std::printf("js: the JavaScript engine could not start\n");
         return;

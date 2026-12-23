@@ -778,20 +778,23 @@ bool fetch_once(const std::string& method, const Url& url, const std::string& bo
     bool secure = url.scheme == "https";
     std::string host = url.host;
     if (url.port != (secure ? 443 : 80)) host += ":" + std::to_string(url.port);
+    bool has_body = method != "GET" && method != "HEAD";
+    bool custom_accept = false;
+    for (const auto& h : extra) custom_accept = custom_accept || to_lower(h.first) == "accept";
     std::string request = method + " " + url.path + " HTTP/1.1\r\n"
                           "Host: " + host + "\r\n"
-                          "User-Agent: " + user_agent() + "\r\n"
-                          "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
-                          "Accept-Language: en-US,en;q=0.9\r\n"
-                          "Accept-Encoding: gzip, deflate, br\r\n";
+                          "User-Agent: " + user_agent() + "\r\n";
+    if (!custom_accept) request += "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
+    request += "Accept-Language: en-US,en;q=0.9\r\n"
+               "Accept-Encoding: gzip, deflate, br\r\n";
     std::string cookies = cookie_header(url);
     if (!cookies.empty()) request += "Cookie: " + cookies + "\r\n";
     if (referer && referer->scheme != "about") {
         request += "Referer: " + referer->to_string() + "\r\n";
-        if (method == "POST") request += "Origin: " + origin_of(*referer) + "\r\n";
+        if (has_body) request += "Origin: " + origin_of(*referer) + "\r\n";
     }
-    if (method == "POST") {
-        request += "Content-Type: " + content_type + "\r\n";
+    if (has_body) {
+        if (!content_type.empty()) request += "Content-Type: " + content_type + "\r\n";
         request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     }
     for (const auto& h : extra) request += h.first + ": " + h.second + "\r\n";
@@ -931,6 +934,98 @@ bool http_post(const Url& url, const std::string& body, const std::string& conte
                int max_redirects) {
     return http_request("POST", url, body, content_type, &referer, out, final_url, err,
                         max_redirects);
+}
+
+bool http_get_range(const Url& url, long long first, long long last, const Url* referer, HttpResponse& out,
+                    Url& final_url, std::string& err) {
+    err.clear();
+    Url current = url;
+    for (int hop = 0; hop <= 5; hop++) {
+        final_url = current;
+        if (current.scheme != "http" && current.scheme != "https") {
+            err = "unsupported scheme: " + current.scheme;
+            return false;
+        }
+        if (adblock_blocks(current)) {
+            err = "blocked by the ad blocker";
+            return false;
+        }
+        std::string range = "bytes=" + std::to_string(first) + "-" + (last >= first ? std::to_string(last) : "");
+        HeaderList extra{{"Range", range}};
+        if (!fetch_once("GET", current, "", "", referer, extra, out, err)) return false;
+        auto location = out.headers.find("location");
+        if (out.status >= 300 && out.status < 400 && location != out.headers.end()) {
+            Url next;
+            if (!resolve_url(current, location->second, next, err)) return false;
+            current = next;
+            continue;
+        }
+        return true;
+    }
+    err = "too many redirects";
+    return false;
+}
+
+bool http_fetch(const std::string& method_in, const Url& url, const std::string& body_in, const HttpHeaders& headers,
+                const Url* referer, HttpResponse& out, Url& final_url, std::string& err) {
+    static const char* const kForbidden[] = {
+        "host", "connection", "content-length", "cookie", "cookie2", "user-agent", "accept-encoding",
+        "accept-language", "accept-charset", "referer", "origin", "transfer-encoding", "te", "trailer",
+        "keep-alive", "upgrade", "expect", "via", "date", "dnt", "access-control-request-headers",
+        "access-control-request-method"};
+    std::string method = method_in;
+    std::string body = body_in;
+    std::string content_type;
+    HeaderList extra;
+    for (const auto& h : headers) {
+        std::string name = to_lower(trim(h.first));
+        if (name.empty() || name.find_first_of("\r\n: ") != std::string::npos ||
+            h.second.find_first_of("\r\n") != std::string::npos) {
+            continue;
+        }
+        if (name == "content-type") {
+            content_type = h.second;
+            continue;
+        }
+        bool forbidden = name.rfind("proxy-", 0) == 0 || name.rfind("sec-", 0) == 0;
+        for (const char* f : kForbidden) forbidden = forbidden || name == f;
+        if (!forbidden) extra.push_back({name, h.second});
+    }
+    if (content_type.empty() && method != "GET" && method != "HEAD" && !body.empty()) {
+        content_type = "text/plain;charset=UTF-8";
+    }
+    err.clear();
+    Url current = url;
+    for (int hop = 0; hop <= 5; hop++) {
+        final_url = current;
+        if (current.scheme != "http" && current.scheme != "https") {
+            err = "unsupported scheme: " + current.scheme;
+            return false;
+        }
+        if (adblock_blocks(current)) {
+            err = "blocked by the ad blocker";
+            return false;
+        }
+        bool ok = method == "GET" && extra.empty()
+                      ? fetch_cached("GET", current, "", "", referer, out, err)
+                      : fetch_once(method, current, body, content_type, referer, extra, out, err);
+        if (!ok) return false;
+        auto location = out.headers.find("location");
+        if (out.status >= 300 && out.status < 400 && location != out.headers.end()) {
+            Url next;
+            if (!resolve_url(current, location->second, next, err)) return false;
+            if (out.status != 307 && out.status != 308 && method != "GET" && method != "HEAD") {
+                method = "GET";
+                body.clear();
+                content_type.clear();
+            }
+            current = next;
+            continue;
+        }
+        return true;
+    }
+    err = "too many redirects";
+    return false;
 }
 
 void http_set_thread_progress(HttpProgress* progress) { t_progress = progress; }

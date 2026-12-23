@@ -19,6 +19,7 @@
 
 #include "css/fonts.h"
 #include "ui/images.h"
+#include "media/media.h"
 
 namespace {
 
@@ -491,9 +492,17 @@ struct Renderer::Impl {
     std::map<std::string, SDL_Texture*> textures;
     std::unordered_map<std::string, SDL_Texture*> shapes;
     ImageStore* images = nullptr;
-    std::unordered_map<uint64_t, SDL_Texture*> image_textures;  // by ImageStore frame key
+    std::unordered_map<uint64_t, SDL_Texture*> image_textures;
+    MediaManager* media = nullptr;
+    struct VideoTexture {
+        SDL_Texture* texture = nullptr;
+        int w = 0;
+        int h = 0;
+        uint64_t version = 0;
+    };
+    std::unordered_map<int, VideoTexture> video_textures;
     std::map<int, SDL_Cursor*> system_cursors;
-    std::unordered_map<uint64_t, SDL_Cursor*> custom_cursors;   // by frame key
+    std::unordered_map<uint64_t, SDL_Cursor*> custom_cursors;
     SDL_Cursor* current_cursor = nullptr;
     bool cursor_hidden = false;
 
@@ -870,6 +879,148 @@ struct Renderer::Impl {
         nine_patch(t, tw, th, left, right, top, bottom, dest);
     }
 
+    SDL_Texture* video_texture(int id) {
+        MediaManager::VideoView view;
+        if (!media || !media->video_view(id, view) || view.width <= 0 || view.height <= 0) return nullptr;
+        VideoTexture& t = video_textures[id];
+        if (!t.texture || t.w != view.width || t.h != view.height) {
+            if (t.texture) SDL_DestroyTexture(t.texture);
+            t.texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, view.width,
+                                          view.height);
+            t.w = view.width;
+            t.h = view.height;
+            t.version = 0;
+            if (!t.texture) return nullptr;
+            SDL_SetTextureScaleMode(t.texture, SDL_ScaleModeLinear);
+        }
+        if (t.version != view.version) {
+            SDL_UpdateYUVTexture(t.texture, nullptr, view.planes[0], view.pitch[0], view.planes[1], view.pitch[1],
+                                 view.planes[2], view.pitch[2]);
+            t.version = view.version;
+        }
+        return t.texture;
+    }
+
+    void forget_videos() {
+        for (auto it = video_textures.begin(); it != video_textures.end();) {
+            if (media && media->alive(it->first)) {
+                ++it;
+                continue;
+            }
+            if (it->second.texture) SDL_DestroyTexture(it->second.texture);
+            it = video_textures.erase(it);
+        }
+    }
+
+    void clear_videos() {
+        for (auto& kv : video_textures) {
+            if (kv.second.texture) SDL_DestroyTexture(kv.second.texture);
+        }
+        video_textures.clear();
+    }
+
+    void triangle(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t rgb) {
+        SDL_Color color = to_sdl_color(rgb);
+        color.a = 255;
+        SDL_Vertex v[3];
+        const float points[3][2] = {{x0, y0}, {x1, y1}, {x2, y2}};
+        for (int i = 0; i < 3; i++) {
+            v[i].position.x = points[i][0];
+            v[i].position.y = points[i][1];
+            v[i].color = color;
+            v[i].tex_coord.x = 0;
+            v[i].tex_coord.y = 0;
+        }
+        SDL_RenderGeometry(renderer, nullptr, v, 3, nullptr, 0);
+    }
+
+    void media_text(const std::string& text, int x, int y, int w, int h, int px, uint32_t color, bool centre) {
+        FontKey key;
+        key.px = px;
+        int tw = 0, th = 0;
+        SDL_Texture* texture = texture_for(text, key, color, tw, th);
+        if (!texture || w <= 0) return;
+        int shown = std::min(tw, w);
+        SDL_Rect src{0, 0, shown, th};
+        SDL_Rect dest{centre ? x + (w - shown) / 2 : x, y + (h - th) / 2, shown, th};
+        SDL_RenderCopy(renderer, texture, &src, &dest);
+    }
+
+    void draw_controls(const MediaInfo& info, const SDL_Rect& box) {
+        MediaControls c = media_controls(box.x, box.y, box.w, box.h, info.audio);
+        uint32_t ink = info.audio ? 0x202124 : 0xFFFFFF;
+        uint32_t accent = info.audio ? 0x1A73E8 : 0xFFFFFF;
+        if (info.audio) {
+            fill(box, 0xF1F3F4, 255, 0);
+        } else {
+            fill(SDL_Rect{c.bar.x, c.bar.y, c.bar.w, c.bar.h}, 0x000000, 150, 0);
+        }
+        float px = c.play.x + c.play.w / 2.0f;
+        float py = c.play.y + c.play.h / 2.0f;
+        if (info.paused) {
+            triangle(px - 5, py - 7, px - 5, py + 7, px + 7, py, ink);
+        } else {
+            fill(SDL_Rect{(int)px - 6, (int)py - 7, 4, 14}, ink, 255, 0);
+            fill(SDL_Rect{(int)px + 2, (int)py - 7, 4, 14}, ink, 255, 0);
+        }
+        if (c.time.w > 0) {
+            std::string text = media_time(info.current) + " / " +
+                               (info.duration > 0 ? media_time(info.duration) : std::string("--:--"));
+            media_text(text, c.time.x, c.time.y, c.time.w, c.time.h, 12, ink, false);
+        }
+        if (c.track.w > 0) {
+            SDL_Rect track{c.track.x, c.track.y, c.track.w, c.track.h};
+            fill(track, ink, 70, 0);
+            if (info.duration > 0) {
+                int buffered = (int)(c.track.w * std::clamp(info.buffered_end / info.duration, 0.0, 1.0));
+                int played = (int)(c.track.w * std::clamp(info.current / info.duration, 0.0, 1.0));
+                fill(SDL_Rect{track.x, track.y, buffered, track.h}, ink, 110, 0);
+                fill(SDL_Rect{track.x, track.y, played, track.h}, accent, 255, 0);
+                fill(SDL_Rect{track.x + played - 5, track.y - 3, 10, 10}, accent, 255, 0);
+            }
+        }
+        float mx = c.mute.x + 6.0f;
+        float my = c.mute.y + c.mute.h / 2.0f;
+        fill(SDL_Rect{(int)mx, (int)my - 3, 4, 6}, ink, 255, 0);
+        triangle(mx + 4, my - 3, mx + 10, my - 8, mx + 10, my + 8, ink);
+        triangle(mx + 4, my - 3, mx + 10, my + 8, mx + 4, my + 3, ink);
+        if (info.muted || info.volume <= 0) {
+            fill(SDL_Rect{(int)mx + 11, (int)my - 1, 9, 2}, ink, 255, 45);
+            fill(SDL_Rect{(int)mx + 11, (int)my - 1, 9, 2}, ink, 255, -45);
+        } else {
+            fill(SDL_Rect{(int)mx + 13, (int)my - 3, 2, 6}, ink, 255, 0);
+            fill(SDL_Rect{(int)mx + 17, (int)my - 6, 2, 12}, ink, 255, 0);
+        }
+    }
+
+    void draw_media(const RectCmd& r, int dx, int dy, const SDL_Rect& clip) {
+        if (!media) return;
+        MediaInfo info = media->info(r.video);
+        SDL_Rect box{r.x + dx, r.y + dy, r.w, r.h};
+        if (!info.audio) {
+            SDL_Texture* texture = video_texture(r.video);
+            if (texture) {
+                fill(box, 0x000000, r.alpha, 0);
+                int vw = info.width > 0 ? info.width : 16;
+                int vh = info.height > 0 ? info.height : 9;
+                double scale = std::min((double)box.w / vw, (double)box.h / vh);
+                int w = std::max(1, (int)std::lround(vw * scale));
+                int h = std::max(1, (int)std::lround(vh * scale));
+                SDL_Rect dest{box.x + (box.w - w) / 2, box.y + (box.h - h) / 2, w, h};
+                SDL_SetTextureAlphaMod(texture, r.alpha);
+                SDL_RenderCopy(renderer, texture, nullptr, &dest);
+            } else if (r.image >= 0) {
+                draw_image(r, dx, dy, clip);
+            }
+            if (info.error) {
+                fill(box, 0x202124, r.alpha, 0);
+                media_text("This video can't be played", box.x, box.y, box.w, box.h, 14, 0xE8EAED, true);
+                return;
+            }
+        }
+        if (info.controls || info.audio) draw_controls(info, box);
+    }
+
     void masked_image(const RectCmd& r, int ox, int oy, const SDL_Rect& clip) {
         if (!images || r.alpha == 0 || r.w <= 0 || r.h <= 0 || r.tile_w <= 0 || r.tile_h <= 0) return;
         if (r.w > 2048 || r.h > 2048) {
@@ -1243,6 +1394,7 @@ void Renderer::shutdown() {
     impl_->clear_shapes();
     impl_->clear_textures();
     impl_->clear_image_textures();
+    impl_->clear_videos();
     if (SDL_WasInit(SDL_INIT_VIDEO)) impl_->free_cursors();
     for (auto& kv : impl_->fonts) {
         if (kv.second) TTF_CloseFont(kv.second);
@@ -1293,6 +1445,7 @@ int Renderer::ascent(const FontKey& font) {
 
 void Renderer::begin_frame() {
     impl_->forget_evicted();
+    impl_->forget_videos();
     impl_->set_draw_color(0xFFFFFF);
     SDL_RenderClear(impl_->renderer);
 }
@@ -1337,7 +1490,9 @@ void Renderer::draw_list(const DisplayList& list, int dx, int page_dy, const Rec
         if (!own_clip(dest.x, dest.y, r.clip_x, r.clip_y, r.clip_w, r.clip_h, area)) return;
         bool clipped = r.clip_w >= 0;
         if (clipped) SDL_RenderSetClipRect(impl_->renderer, &area);
-        if (r.image >= 0) {
+        if (r.video >= 0) {
+            impl_->draw_media(r, dx, dy, area);
+        } else if (r.image >= 0) {
             if (r.rounded() && r.angle == 0) {
                 impl_->masked_image(r, dx, dy, area);
             } else {
@@ -1396,14 +1551,18 @@ void Renderer::draw_list(const DisplayList& list, int dx, int page_dy, const Rec
     for (const RectCmd& r : list.rects) top = std::max(top, r.layer);
     for (const TextRun& run : list.texts) top = std::max(top, run.layer);
     if (top == 0) {
-        for (const RectCmd& r : list.rects) draw_rect(r);
+        for (const RectCmd& r : list.rects) {
+            if (!r.marker) draw_rect(r);
+        }
         for (const TextRun& run : list.texts) draw_text(run);
     } else {
         std::vector<const RectCmd*> rects;
         std::vector<const TextRun*> texts;
         rects.reserve(list.rects.size());
         texts.reserve(list.texts.size());
-        for (const RectCmd& r : list.rects) rects.push_back(&r);
+        for (const RectCmd& r : list.rects) {
+            if (!r.marker) rects.push_back(&r);
+        }
         for (const TextRun& run : list.texts) texts.push_back(&run);
         std::stable_sort(rects.begin(), rects.end(), [](const RectCmd* a, const RectCmd* b) { return a->layer < b->layer; });
         std::stable_sort(texts.begin(), texts.end(), [](const TextRun* a, const TextRun* b) { return a->layer < b->layer; });
@@ -1435,6 +1594,10 @@ bool Renderer::toggle_fullscreen() {
 
 void Renderer::set_images(ImageStore* images) {
     impl_->images = images;
+}
+
+void Renderer::set_media(MediaManager* media) {
+    impl_->media = media;
 }
 
 void Renderer::set_cursor(Cursor cursor, int custom_image, int hot_x, int hot_y) {

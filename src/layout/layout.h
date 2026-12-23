@@ -54,6 +54,7 @@ struct RectCmd {
     float angle = 0;
     const Node* node = nullptr;
     int image = -1;
+    int video = -1;
     int tile_x = 0, tile_y = 0, tile_w = 0, tile_h = 0;
     bool repeat_x = false;
     bool repeat_y = false;
@@ -67,6 +68,7 @@ struct RectCmd {
     int shadow_dx = 0, shadow_dy = 0, blur = 0, spread = 0;
     int clip_x = 0, clip_y = 0, clip_w = -1, clip_h = 0;
     bool fixed = false;
+    bool marker = false;
     bool rounded() const { return rx[0] > 0 || rx[1] > 0 || rx[2] > 0 || rx[3] > 0; }
 };
 
@@ -123,6 +125,9 @@ struct ImageRef {
 struct NodeImages {
     ImageRef content;
     ImageRef background;
+    int media = -1;
+    int media_w = 0;
+    int media_h = 0;
 };
 
 using ImageMap = std::unordered_map<const Node*, NodeImages>;

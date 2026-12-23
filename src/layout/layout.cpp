@@ -177,6 +177,13 @@ RectCmd make_rect(int x, int y, int w, int h, uint32_t color, const Node* node =
     return r;
 }
 
+RectCmd box_marker(int x, int y, int w, int h, const Node* node) {
+    RectCmd r = make_rect(x, y, w, h, 0, node);
+    r.alpha = 0;
+    r.marker = true;
+    return r;
+}
+
 struct Radii {
     int rx[4] = {0, 0, 0, 0};
     int ry[4] = {0, 0, 0, 0};
@@ -643,8 +650,8 @@ private:
             if (s.visible) layout_control(node, s, parent);
             return;
         }
-        if (tag == "img" || tag == "svg") {
-            if (tag == "img" && !positioned_child_ && depth_ < kMaxNesting &&
+        if (tag == "img" || tag == "svg" || tag == "video" || tag == "audio") {
+            if (tag != "svg" && !positioned_child_ && depth_ < kMaxNesting &&
                 (s.position == Position::Absolute || s.position == Position::Fixed)) {
                 layout_positioned_replaced(node, s, parent);
                 return;
@@ -858,6 +865,9 @@ private:
             pending_space_ = 0;
         }
         if (s.position != Position::Static) settle_anchors(pos_frame_, f.boxed ? y_ - m.border[2] : y_);
+        if (f.node && f.node->type == NodeType::Element) {
+            dl_.rects.push_back(box_marker(f.x, f.top, f.w, std::max(0, y_ - f.top), f.node));
+        }
         apply_effects(s, f.x, f.top, f.w, std::max(0, y_ - f.top), dl_.rects, f.rect_mark, dl_.texts,
                       f.text_mark, dl_.widgets, f.widget_mark);
         int dx = 0, dy = 0;
@@ -989,7 +999,8 @@ private:
             FlexItem item;
             item.node = c;
             item.style = cs;
-            item.boxed = !is_control(c->tag) && c->tag != "img" && c->tag != "svg";
+            item.boxed = !is_control(c->tag) && c->tag != "img" && c->tag != "svg" && c->tag != "video" &&
+                         c->tag != "audio";
             items.push_back(std::move(item));
         });
         std::stable_sort(items.begin(), items.end(), [](const FlexItem& a, const FlexItem& b) {
@@ -1575,6 +1586,7 @@ private:
                           b.rects, b.scrollers);
             }
         }
+        b.rects.push_back(box_marker(ox, mt, box_w, box_h, node));
         apply_effects(s, ox, mt, box_w, box_h, b.rects, 0, b.texts, 0, b.widgets, 0);
         return b;
     }
@@ -1873,10 +1885,20 @@ private:
         if (svg && (s.position == Position::Absolute || s.position == Position::Fixed)) return;
 
         ImageRef ref;
+        int media = -1;
+        int media_w = 0;
+        int media_h = 0;
         if (images_) {
             auto it = images_->find(node);
-            if (it != images_->end()) ref = it->second.content;
+            if (it != images_->end()) {
+                ref = it->second.content;
+                media = it->second.media;
+                media_w = it->second.media_w;
+                media_h = it->second.media_h;
+            }
         }
+        bool video = node->tag == "video";
+        bool audio = node->tag == "audio";
 
         int cw = right_ - left_;
         BoxMetrics m = box_metrics(s, cw);
@@ -1889,13 +1911,16 @@ private:
         bool has_view_box = svg && view_box(node, vb_w, vb_h);
 
         double ratio = 0;
-        if (ref.ready && ref.width > 0 && ref.height > 0) {
+        if (video && media_w > 0 && media_h > 0) {
+            ratio = (double)media_w / media_h;
+        } else if (ref.ready && ref.width > 0 && ref.height > 0) {
             ratio = (double)ref.width / ref.height;
         } else if (aw > 0 && ah > 0) {
             ratio = (double)aw / ah;
         } else if (has_view_box) {
             ratio = vb_w / vb_h;
         }
+        if (video && ratio <= 0) ratio = 2.0;
 
         int w = -1;
         int h = -1;
@@ -1909,14 +1934,21 @@ private:
         if (w < 0 && aw > 0 && !(css_h && ratio > 0)) w = aw;
         if (h < 0 && ah > 0 && !(css_w && ratio > 0)) h = ah;
 
+        if (audio) {
+            if (w < 0) w = 300;
+            if (h < 0) h = 54;
+        }
         if (w < 0 && h < 0) {
-            if (ref.ready) {
+            if (video && media_w > 0 && media_h > 0) {
+                w = media_w;
+                h = media_h;
+            } else if (ref.ready) {
                 w = ref.width;
                 h = ref.height;
             } else if (has_view_box) {
                 w = (int)std::lround(vb_w);
                 h = (int)std::lround(vb_h);
-            } else if (svg) {
+            } else if (svg || video) {
                 w = 300;
                 h = 150;
             }
@@ -1961,7 +1993,17 @@ private:
 
         if (s.visible) {
             paint_background(node, s, ox, mt, box_w, box_h, true, b.rects, b.rects.size());
-            if (ref.ready && w > 0 && h > 0) {
+            if ((video || audio) && w > 0 && h > 0) {
+                RectCmd player = make_rect(cx, cy, w, h, 0, node);
+                player.video = media;
+                if (video && ref.ready) {
+                    player.image = ref.id;
+                    fit_image(ObjectFit::Contain, ref.width, ref.height, cx, cy, w, h, player);
+                } else if (media < 0) {
+                    player.alpha = 0;
+                }
+                b.rects.push_back(player);
+            } else if (ref.ready && w > 0 && h > 0) {
                 RectCmd img = make_rect(cx, cy, w, h, 0, node);
                 img.image = ref.id;
                 ObjectFit fit = s.object_fit;
@@ -1989,6 +2031,7 @@ private:
                 for (RectCmd& r : b.rects) r.alpha = (uint8_t)std::lround(r.alpha * in.alpha);
             }
         }
+        b.rects.push_back(box_marker(ox, mt, box_w, box_h, node));
         apply_effects(s, ox, mt, box_w, box_h, b.rects, 0, b.texts, 0, b.widgets, 0);
 
         if (s.display == DisplayKind::Block || s.display == DisplayKind::ListItem) {
@@ -2187,7 +2230,7 @@ private:
         for (const auto& child : node->children) {
             const Node* c = child.get();
             if (c->type != NodeType::Element) continue;
-            if (c->tag == "img" || c->tag == "svg" || has_graphic(c)) return true;
+            if (c->tag == "img" || c->tag == "svg" || c->tag == "video" || has_graphic(c)) return true;
         }
         return false;
     }
@@ -2369,6 +2412,7 @@ private:
         hit.h = box_h;
         b.widgets.push_back(hit);
         b.ascent = baseline;
+        b.rects.push_back(box_marker(ox, mt, box_w, box_h, node));
         apply_effects(s, ox, mt, box_w, box_h, b.rects, 0, b.texts, 0, b.widgets, 0);
         return b;
     }
@@ -2435,6 +2479,15 @@ private:
     }
 
     void emit_box(LineBox& b) {
+        if (b.box.node && b.box.node->type == NodeType::Element) {
+            bool has = false;
+            for (const RectCmd& r : b.rects) has = has || (r.marker && r.node == b.box.node);
+            if (!has) {
+                RectCmd mark = box_marker(b.box.x, b.box.y, b.box.w, b.box.h, b.box.node);
+                mark.fixed = b.box.fixed;
+                dl_.rects.push_back(mark);
+            }
+        }
         for (RectCmd r : b.rects) {
             r.x += b.box.x;
             r.y += b.box.y;

@@ -32,6 +32,10 @@ constexpr uint32_t kTabStripBg = 0xDEE1E6;
 constexpr uint32_t kTabHoverBg = 0xEBEDF0;
 constexpr uint32_t kTabTextColor = 0x45474A;
 constexpr uint32_t kSuggestUrl = 0x1A73E8;
+constexpr uint32_t kIncognitoStripBg = 0x35363A;
+constexpr uint32_t kIncognitoTabHover = 0x4A4B50;
+constexpr uint32_t kIncognitoTabText = 0xE8EAED;
+constexpr uint32_t kIncognitoBadgeBg = 0x5F6368;
 
 constexpr int kFieldPadding = 6;
 constexpr int kButtonSize = 28;
@@ -49,6 +53,7 @@ constexpr int kMaxTabWidth = 220;
 constexpr int kNewTabWidth = 28;
 constexpr int kCloseSize = 18;
 constexpr int kSuggestRow = 30;
+constexpr int kIncognitoWidth = 92;
 
 const char* const kBackGlyph = "\xE2\x86\x90";
 const char* const kForwardGlyph = "\xE2\x86\x92";
@@ -238,7 +243,7 @@ void Chrome::place_tabs(int width) {
     tab_boxes_.clear();
     tab_close_.clear();
     int n = (int)tabs_.size();
-    int avail = width - 16 - kNewTabWidth - 8;
+    int avail = width - 16 - kNewTabWidth - 8 - (incognito_ ? kIncognitoWidth + 8 : 0);
     int w = n > 0 ? std::clamp(avail / n, kMinTabWidth, kMaxTabWidth) : kMaxTabWidth;
     int x = 8;
     for (int i = 0; i < n; i++) {
@@ -251,6 +256,9 @@ void Chrome::place_tabs(int width) {
         x += w;
     }
     new_tab_ = Rect{x + 2, kTabTop + 2, kNewTabWidth, kTabStripHeight - kTabTop - 6};
+    incognito_badge_ = incognito_ ? Rect{width - 8 - kIncognitoWidth, kTabTop + 2, kIncognitoWidth,
+                                         kTabStripHeight - kTabTop - 6}
+                                  : Rect{};
 }
 
 int Chrome::tab_index_at(int x, int y) const {
@@ -263,27 +271,36 @@ int Chrome::tab_index_at(int x, int y) const {
 void Chrome::draw_tabs(DisplayList& dl, const FontKey& font, FontMetrics& metrics) {
     FontKey small = font;
     small.px = 13;
+    uint32_t hover_bg = incognito_ ? kIncognitoTabHover : kTabHoverBg;
+    uint32_t idle_text = incognito_ ? kIncognitoTabText : kTabTextColor;
     for (size_t i = 0; i < tab_boxes_.size() && i < tabs_.size(); i++) {
         const Rect& box = tab_boxes_[i];
         bool active = (int)i == active_tab_;
         if (active) {
             push_round(dl, Rect{box.x, box.y, box.w, box.h}, kToolbarBg, 8, 0);
         } else if ((int)i == hovered_tab_) {
-            push_round(dl, Rect{box.x, box.y + 2, box.w, box.h - 6}, kTabHoverBg, 8, 8);
+            push_round(dl, Rect{box.x, box.y + 2, box.w, box.h - 6}, hover_bg, 8, 8);
         }
         const Rect& close = tab_close_[i];
         int text_x = box.x + 12;
         int text_right = (close.w > 0 ? close.x : box.x + box.w) - 4;
         std::string title = fit_text(tabs_[i], text_right - text_x, small, metrics);
-        push_text(dl, title, text_x, text_top(box, small, metrics), small, active ? kTextColor : kTabTextColor,
+        push_text(dl, title, text_x, text_top(box, small, metrics), small, active ? kTextColor : idle_text,
                   metrics);
         if (close.w > 0) {
-            if ((int)i == hovered_tab_ && hovered_ == Part::TabClose) push_round(dl, close, kButtonHoverBg, 9, 9);
-            push_centered(dl, kCloseGlyph, close, small, kTextColor, metrics);
+            bool dark = incognito_ && !active;
+            if ((int)i == hovered_tab_ && hovered_ == Part::TabClose) {
+                push_round(dl, close, dark ? kIncognitoBadgeBg : kButtonHoverBg, 9, 9);
+            }
+            push_centered(dl, kCloseGlyph, close, small, dark ? kIncognitoTabText : kTextColor, metrics);
         }
     }
-    if (hovered_ == Part::NewTab) push_round(dl, new_tab_, kTabHoverBg, 6, 6);
-    push_centered(dl, "+", new_tab_, font, kTextColor, metrics);
+    if (hovered_ == Part::NewTab) push_round(dl, new_tab_, hover_bg, 6, 6);
+    push_centered(dl, "+", new_tab_, font, incognito_ ? kIncognitoTabText : kTextColor, metrics);
+    if (incognito_badge_.w > 0) {
+        push_round(dl, incognito_badge_, kIncognitoBadgeBg, 6, 6);
+        push_centered(dl, "Incognito", incognito_badge_, small, kIncognitoTabText, metrics);
+    }
 }
 
 void Chrome::place_menu() {
@@ -307,6 +324,7 @@ void Chrome::place_menu() {
     rows_.push_back(zoom);
     rule();
     add(ChromeAction::NewTab, "New tab", "Ctrl+T");
+    add(ChromeAction::NewIncognito, "New incognito window", "Ctrl+Shift+N");
     rule();
     add(ChromeAction::Find, "Find on page", "Ctrl+F");
     add(ChromeAction::Bookmark, bookmarked_ ? "Remove bookmark" : "Bookmark this page", "Ctrl+D");
@@ -629,7 +647,7 @@ DisplayList Chrome::build(int width, FontMetrics& metrics) {
 
     DisplayList dl;
     dl.height = kToolbarHeight;
-    push_rect(dl, Rect{0, 0, width, kTabStripHeight}, kTabStripBg);
+    push_rect(dl, Rect{0, 0, width, kTabStripHeight}, incognito_ ? kIncognitoStripBg : kTabStripBg);
     push_rect(dl, Rect{0, kTabStripHeight, width, kNavBarHeight}, kToolbarBg);
     push_rect(dl, Rect{0, kToolbarHeight - 1, width, 1}, kSeparator);
     draw_tabs(dl, font, metrics);

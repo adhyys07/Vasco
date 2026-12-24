@@ -1,6 +1,6 @@
 # Vasco
 
-**Vasco** is a web browser built from scratch in **C++17**, made as a learning project. It does its own networking, HTML parsing, CSS, layout and painting, runs JavaScript, and plays video and audio, without using an existing browser engine.
+**Vasco** is a web browser built from scratch in **C++**, made as a learning project. It does its own networking, HTML parsing, CSS, layout and painting, runs JavaScript, and plays video and audio, without using an existing browser engine.
 
 ---
 
@@ -13,7 +13,7 @@
 5. Draws **`<canvas>`** 2D graphics (paths, gradients, text, images, `toDataURL`)
 6. Shows **`<iframe>`** pages and **SVG** images
 7. Plays **`<video>` and `<audio>`** with FFmpeg, including HLS (`.m3u8`) streams and Media Source Extensions for streaming sites
-8. Lays the page out and paints it in an **SDL2** window, only redrawing what changed
+8. Lays out and paints pages in an **SDL2** window. Vasco reuses unchanged content when it can, but redraws the full page for video and animated images.
 
 **You type a URL → Vasco builds the page itself.**
 
@@ -23,17 +23,17 @@
 - Incognito windows
 - Bookmarks, history (`Ctrl H`), downloads (`Ctrl J`) and a settings page (`about:settings`)
 - Password manager: offers to save logins and fills them in later. Passwords are encrypted with your Windows account (`about:passwords`)
-- Picture-in-picture for videos (right-click a video)
-- Reader view (`F9`) and DevTools with a console and element tree (`F12`)
+- Right-click a video and choose **Picture in picture**. In the floating window, press `Space` to play or pause, `←` or `→` to seek five seconds, and `Esc` to close it.
+- Reader view (`F9`) and DevTools (`F12`). DevTools opens a new tab with a snapshot of the console messages, errors and element tree.
 - Dark mode for the browser, and an optional dark mode for pages
-- Reopens your tabs on start, and after a crash
+- When you start Vasco without a URL, it reopens your tabs by default. You can turn this off in `about:settings`. After a crash, Vasco still tries to restore your tabs. Incognito tabs are never saved.
 - Built-in ad and tracker blocking
 - Extensions (`--load-extension`)
 - Sends Google searches to another search engine, and YouTube links to an Invidious front-end (both optional, because Google shows Vasco a CAPTCHA)
 
 ### What doesn't work
 
-- Sites that need DRM (Netflix, Spotify, Prime Video and others) can't play. DRM needs a licensed component that open-source and independent browsers can't get.
+- Vasco can't play media that requires DRM.
 - Big web apps can still render incorrectly or not at all, and some CSS is missing.
 - Pages inside `<iframe>`s don't run JavaScript.
 - Text inside inline SVG doesn't show, and CSS `skew()` has no effect.
@@ -50,7 +50,11 @@
 - **Build:** CMake + Ninja, MSYS2 MinGW64 on Windows
 
 
-## Running Locally
+## Running on Windows
+
+Download the Windows x64 ZIP from the [latest release](https://github.com/adhyys07/Vasco/releases/latest), extract the whole archive, then run `minibrowser.exe`. Keep the DLLs in the same folder as the EXE.
+
+## Building from source
 
 Install the dependencies in an **MSYS2 MinGW64** shell:
 

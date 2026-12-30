@@ -434,7 +434,9 @@ std::string arg(JSContext* ctx, int argc, JSValueConst* argv, int i) { return i 
 
 JSValue js_str(JSContext* ctx, const std::string& s) { return JS_NewStringLen(ctx, s.data(), s.size()); }
 
-int worker_interrupt(JSRuntime*, void* opaque) { return static_cast<WorkerThread*>(opaque)->stop ? 1 : 0; }
+// QuickJS releases differ in whether the callback receives a runtime or a context.
+template<class InterruptContext>
+int worker_interrupt(InterruptContext*, void* opaque) { return static_cast<WorkerThread*>(opaque)->stop ? 1 : 0; }
 
 bool resolve_from(const Url& base, const std::string& spec, std::string& out) {
     Url target;

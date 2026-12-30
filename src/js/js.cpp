@@ -1467,7 +1467,9 @@ const ApiFunction kApi[] = {
 
 #undef API_FN
 
-int interrupt_handler(JSRuntime*, void* opaque) {
+// QuickJS releases differ in whether the callback receives a runtime or a context.
+template<class InterruptContext>
+int interrupt_handler(InterruptContext*, void* opaque) {
     return std::chrono::steady_clock::now() > static_cast<JsState*>(opaque)->deadline ? 1 : 0;
 }
 

@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -25,6 +26,7 @@
 #include <unistd.h>
 #endif
 
+#include "core/session_journal.h"
 #include "css/animation.h"
 #include "css/cascade.h"
 #include "css/css.h"
@@ -4924,20 +4926,23 @@ struct Browser : LayoutBridge {
         if (text == session_written) return;
         std::string path = profile_path("session.txt");
         if (path.empty()) return;
-        {
-            std::ofstream out(path + ".tmp", std::ios::binary | std::ios::trunc);
-            if (!out) return;
-            out << text;
-            if (!out) return;
-        }
-        std::remove(path.c_str());
-        std::rename((path + ".tmp").c_str(), path.c_str());
-        session_written = text;
+        SessionJournal journal(profile_path("session.wal"));
+        if (journal.append(text)) session_written = text;
+        else std::fprintf(stderr, "Could not persist session journal\n");
     }
 
     bool restore_session() {
-        std::ifstream in(profile_path("session.txt"), std::ios::binary);
-        if (!in) return false;
+        std::string snapshot;
+        SessionJournal journal(profile_path("session.wal"));
+        if (!journal.recover(snapshot)) {
+            // Read sessions created before the journal was introduced.
+            std::ifstream legacy(profile_path("session.txt"), std::ios::binary);
+            if (!legacy) return false;
+            std::ostringstream contents;
+            contents << legacy.rdbuf();
+            snapshot = contents.str();
+        }
+        std::istringstream in(snapshot);
         std::vector<TabState> restored;
         int active = 0, chosen = 0, index = 0;
         std::string line;

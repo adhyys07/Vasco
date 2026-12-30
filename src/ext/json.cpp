@@ -26,13 +26,20 @@ void put_utf8(std::string& out, unsigned long cp) {
     }
 }
 
-struct Parser {
+enum class TokenKind { End, Error, ObjectOpen, ObjectClose, ArrayOpen, ArrayClose,
+                       Colon, Comma, String, Number, True, False, Null };
+struct Token {
+    TokenKind kind = TokenKind::Error;
+    std::string text;
+    double number = 0;
+};
+
+// The lexer owns the character cursor. The parser consumes only tokens.
+struct JsonLexer {
     const std::string& s;
     size_t i = 0;
     std::string err;
-
-    explicit Parser(const std::string& source) : s(source) {}
-
+    explicit JsonLexer(const std::string& source) : s(source) {}
     bool fail(const std::string& message) {
         if (err.empty()) err = message + " at offset " + std::to_string(i);
         return false;
@@ -114,65 +121,98 @@ struct Parser {
         return fail("unterminated string");
     }
 
-    bool literal(const char* word, Json& out, Json::Type type, bool value) {
-        size_t n = std::char_traits<char>::length(word);
-        if (s.compare(i, n, word) != 0) return fail("unexpected character");
-        i += n;
-        out.type = type;
-        out.boolean = value;
-        return true;
-    }
 
-    bool value(Json& out, int depth) {
-        if (depth > kMaxDepth) return fail("nesting is too deep");
+    Token next() {
         skip();
-        if (i >= s.size()) return fail("unexpected end of input");
+        if (i == s.size()) return {TokenKind::End, {}, 0};
         char c = s[i];
-        if (c == '{' || c == '[') {
-            bool object = c == '{';
-            char close = object ? '}' : ']';
-            out.type = object ? Json::Type::Object : Json::Type::Array;
-            i++;
-            while (true) {
-                skip();
-                if (i < s.size() && s[i] == close) {
-                    i++;
-                    return true;
-                }
-                std::string key;
-                if (object) {
-                    if (i >= s.size() || s[i] != '"') return fail("expected a key");
-                    if (!string(key)) return false;
-                    skip();
-                    if (i >= s.size() || s[i] != ':') return fail("expected ':'");
-                    i++;
-                }
-                Json item;
-                if (!value(item, depth + 1)) return false;
-                if (object) out.keys.push_back(std::move(key));
-                out.items.push_back(std::move(item));
-                skip();
-                if (i < s.size() && s[i] == ',') {
-                    i++;
-                } else if (i >= s.size() || s[i] != close) {
-                    return fail(object ? "expected ',' or '}'" : "expected ',' or ']'");
-                }
-            }
+        TokenKind punctuation;
+        switch (c) {
+            case '{': punctuation = TokenKind::ObjectOpen; break;
+            case '}': punctuation = TokenKind::ObjectClose; break;
+            case '[': punctuation = TokenKind::ArrayOpen; break;
+            case ']': punctuation = TokenKind::ArrayClose; break;
+            case ':': punctuation = TokenKind::Colon; break;
+            case ',': punctuation = TokenKind::Comma; break;
+            default: punctuation = TokenKind::Error;
+        }
+        if (punctuation != TokenKind::Error) {
+            ++i;
+            return {punctuation, {}, 0};
         }
         if (c == '"') {
-            out.type = Json::Type::String;
-            return string(out.text);
+            Token token{TokenKind::String, {}, 0};
+            if (!string(token.text)) token.kind = TokenKind::Error;
+            return token;
         }
-        if (c == 't') return literal("true", out, Json::Type::Bool, true);
-        if (c == 'f') return literal("false", out, Json::Type::Bool, false);
-        if (c == 'n') return literal("null", out, Json::Type::Null, false);
+        const char* words[] = {"true", "false", "null"};
+        const TokenKind kinds[] = {TokenKind::True, TokenKind::False, TokenKind::Null};
+        for (int k = 0; k < 3; ++k) {
+            size_t n = std::char_traits<char>::length(words[k]);
+            if (s.compare(i, n, words[k]) == 0) {
+                i += n;
+                return {kinds[k], {}, 0};
+            }
+        }
         const char* start = s.c_str() + i;
         char* end = nullptr;
         double number = std::strtod(start, &end);
-        if (end == start) return fail("unexpected character");
-        i += (size_t)(end - start);
-        out.type = Json::Type::Number;
-        out.number = number;
+        if (end != start) {
+            i += static_cast<size_t>(end - start);
+            return {TokenKind::Number, {}, number};
+        }
+        fail("unexpected character");
+        return {};
+    }
+};
+
+struct Parser {
+    JsonLexer lexer;
+    Token token;
+    std::string err;
+    explicit Parser(const std::string& source) : lexer(source) {}
+    void advance() { token = lexer.next(); }
+    bool fail(const std::string& message) {
+        err = lexer.err.empty() ? message + " at offset " + std::to_string(lexer.i) : lexer.err;
+        return false;
+    }
+    bool value(Json& out, int depth) {
+        if (depth > kMaxDepth) return fail("nesting is too deep");
+        switch (token.kind) {
+            case TokenKind::ObjectOpen:
+            case TokenKind::ArrayOpen: {
+                bool object = token.kind == TokenKind::ObjectOpen;
+                TokenKind close = object ? TokenKind::ObjectClose : TokenKind::ArrayClose;
+                out.type = object ? Json::Type::Object : Json::Type::Array;
+                advance();
+                while (token.kind != close) {
+                    std::string key;
+                    if (object) {
+                        if (token.kind != TokenKind::String) return fail("expected a key");
+                        key = std::move(token.text);
+                        advance();
+                        if (token.kind != TokenKind::Colon) return fail("expected ':'");
+                        advance();
+                    }
+                    Json item;
+                    if (!value(item, depth + 1)) return false;
+                    if (object) out.keys.push_back(std::move(key));
+                    out.items.push_back(std::move(item));
+                    if (token.kind == close) break;
+                    if (token.kind != TokenKind::Comma) return fail("expected comma or closing delimiter");
+                    advance();
+                }
+                advance();
+                return true;
+            }
+            case TokenKind::String: out.type = Json::Type::String; out.text = std::move(token.text); break;
+            case TokenKind::Number: out.type = Json::Type::Number; out.number = token.number; break;
+            case TokenKind::True: out.type = Json::Type::Bool; out.boolean = true; break;
+            case TokenKind::False: out.type = Json::Type::Bool; out.boolean = false; break;
+            case TokenKind::Null: out.type = Json::Type::Null; break;
+            default: return fail("expected a value");
+        }
+        advance();
         return true;
     }
 };
@@ -247,15 +287,15 @@ std::vector<std::string> Json::string_list(const std::string& key) const {
 
 bool parse_json(const std::string& source, Json& out, std::string& err) {
     Parser parser(source);
-    if (source.compare(0, 3, "\xEF\xBB\xBF") == 0) parser.i = 3;
+    if (source.compare(0, 3, "\xEF\xBB\xBF") == 0) parser.lexer.i = 3;
+    parser.advance();
     out = Json{};
     if (!parser.value(out, 0)) {
         err = parser.err;
         return false;
     }
-    parser.skip();
-    if (parser.i != source.size()) {
-        err = "unexpected text after the JSON value at offset " + std::to_string(parser.i);
+    if (parser.token.kind != TokenKind::End) {
+        err = parser.lexer.err.empty() ? "unexpected text after the JSON value at offset " + std::to_string(parser.lexer.i) : parser.lexer.err;
         return false;
     }
     return true;

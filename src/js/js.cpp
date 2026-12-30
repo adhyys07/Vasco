@@ -32,6 +32,7 @@
 #include "layout/style.h"
 #include "net/http.h"
 #include "net/storage.h"
+#include "core/poll_loop.h"
 #include "ext/extensions.h"
 #include "media/media.h"
 
@@ -50,6 +51,7 @@ struct AsyncHttp {
     std::mutex m;
     bool started = false;
     bool done = false;
+    bool ready = false; // Accessed only on the owning thread.
     bool ok = false;
     HttpResponse response;
     Url final_url;
@@ -75,6 +77,7 @@ struct JsState {
     LayoutBridge* layout = nullptr;
     std::function<void(const std::string&, const std::string&)> console;
     std::vector<std::shared_ptr<AsyncHttp>> http_jobs;
+    PollLoop io_loop;
     int next_http = 1;
     std::vector<std::shared_ptr<WorkerThread>> workers;
     int next_worker = 1;
@@ -780,12 +783,13 @@ const ApiFunction kApi[] = {
      }},
     {"http_poll", 0, API_FN {
          JsState* S = state_of(ctx);
+         S->io_loop.poll();
          JSValue list = JS_NewArray(ctx);
          uint32_t n = 0;
          for (size_t i = 0; i < S->http_jobs.size();) {
              std::shared_ptr<AsyncHttp> job = S->http_jobs[i];
              std::lock_guard<std::mutex> lock(job->m);
-             if (job->world != S->world || !job->done) {
+             if (job->world != S->world || !job->ready) {
                  i++;
                  continue;
              }
@@ -2037,6 +2041,15 @@ void JsState::pump_http() {
             job->started = true;
         }
         active++;
+        std::weak_ptr<AsyncHttp> weak = job;
+        io_loop.watch([weak] {
+            auto current = weak.lock();
+            if (!current || current->progress.cancel) return PollLoop::State::Cancelled;
+            std::lock_guard<std::mutex> lock(current->m);
+            return current->done ? PollLoop::State::Ready : PollLoop::State::Pending;
+        }, [weak] {
+            if (auto current = weak.lock()) current->ready = true;
+        });
         std::thread([job] {
             http_set_thread_progress(&job->progress);
             HttpResponse response;

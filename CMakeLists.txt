@@ -10,6 +10,8 @@ endif()
 # Sources grouped by subsystem; the browser pipeline runs net -> dom -> layout -> ui.
 add_executable(minibrowser
   src/main.cpp
+  src/core/poll_loop.cpp
+  src/core/session_journal.cpp
 
   src/net/url.cpp
   src/net/http.cpp
@@ -180,6 +182,10 @@ target_link_libraries(minibrowser PRIVATE Threads::Threads)
 option(VASCO_BUILD_TESTS "Build the unit tests" ON)
 if(VASCO_BUILD_TESTS)
   enable_testing()
+  add_executable(engine_tests tests/engine_tests.cpp src/core/poll_loop.cpp
+                 src/core/session_journal.cpp src/ext/json.cpp)
+  target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME engine COMMAND engine_tests ${CMAKE_CURRENT_BINARY_DIR}/engine-test.wal)
   add_executable(vasco_tests
     tests/vasco_tests.cpp
     src/net/url.cpp

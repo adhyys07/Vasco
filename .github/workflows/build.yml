@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  windows-mingw64:
+  windows-ucrt64:
     runs-on: windows-latest
     defaults:
       run:
@@ -17,22 +17,22 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-SDL2
-            mingw-w64-x86_64-SDL2_ttf
-            mingw-w64-x86_64-SDL2_image
-            mingw-w64-x86_64-freetype
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-quickjs-ng
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-brotli
-            mingw-w64-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl2-compat
+            mingw-w64-ucrt-x86_64-sdl2-ttf
+            mingw-w64-ucrt-x86_64-sdl2-image
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-quickjs-ng
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-brotli
+            mingw-w64-ucrt-x86_64-ffmpeg
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -43,8 +43,26 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
+      - name: Package Windows distribution
+        run: bash tools/package-windows.sh build/minibrowser.exe out/Vasco-windows-x64.zip
+
+      - name: Smoke test packaged browser without MSYS2 on PATH
+        shell: pwsh
+        run: |
+          Expand-Archive out/Vasco-windows-x64.zip out/packaged
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:APPDATA = (New-Item -ItemType Directory -Force out/package-profile).FullName
+          $exe = (Resolve-Path out/packaged/minibrowser.exe).Path
+          $png = Join-Path (Get-Location) 'out/packaged-smoke.png'
+          $p = Start-Process -FilePath $exe -ArgumentList @('--screenshot', ('"' + $png + '"'), 'about:settings') -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'Packaged browser timed out' }
+          if ($p.ExitCode -ne 0 -or !(Test-Path $png) -or (Get-Item $png).Length -lt 1000) {
+            throw "Packaged browser smoke test failed (exit $($p.ExitCode))"
+          }
+
       - name: Upload the browser
         uses: actions/upload-artifact@v4
         with:
           name: minibrowser-windows
-          path: build/minibrowser.exe
+          path: out/Vasco-windows-x64.zip
+          if-no-files-found: error

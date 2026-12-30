@@ -47,7 +47,7 @@
 - **Networking:** OpenSSL (HTTPS), zlib and brotli (compressed pages)
 - **JavaScript:** QuickJS-ng
 - **Media:** FFmpeg (libavformat, libavcodec, libswscale, libswresample)
-- **Build:** CMake + Ninja, MSYS2 MinGW64 on Windows
+- **Build:** CMake + Ninja, MSYS2 UCRT64 on Windows
 
 
 ## Running on Windows
@@ -56,17 +56,17 @@ Download the Windows x64 ZIP from the [latest release](https://github.com/adhyys
 
 ## Building from source
 
-Install the dependencies in an **MSYS2 MinGW64** shell:
+Install the dependencies in an **MSYS2 UCRT64** shell:
 
 ```bash
-pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja \
-  mingw-w64-x86_64-pkgconf mingw-w64-x86_64-SDL2 mingw-w64-x86_64-SDL2_ttf \
-  mingw-w64-x86_64-SDL2_image mingw-w64-x86_64-freetype mingw-w64-x86_64-openssl \
-  mingw-w64-x86_64-zlib mingw-w64-x86_64-brotli mingw-w64-x86_64-quickjs-ng \
-  mingw-w64-x86_64-ffmpeg
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-sdl2-compat mingw-w64-ucrt-x86_64-sdl2-ttf \
+  mingw-w64-ucrt-x86_64-sdl2-image mingw-w64-ucrt-x86_64-freetype mingw-w64-ucrt-x86_64-openssl \
+  mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-brotli mingw-w64-ucrt-x86_64-quickjs-ng \
+  mingw-w64-ucrt-x86_64-ffmpeg
 ```
 
-Then build and run (from the same MinGW64 shell, so the DLLs are found):
+Then build and run (from the same UCRT64 shell, so the DLLs are found):
 
 ```bash
 git clone https://github.com/adhyys07/Vasco.git

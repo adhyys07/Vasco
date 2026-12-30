@@ -8,6 +8,7 @@
 #include <utility>
 #ifdef _WIN32
 #include <io.h>
+#include <sys/locking.h>
 #else
 #include <unistd.h>
 #include <sys/file.h>
